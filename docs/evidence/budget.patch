@@ -1,0 +1,11 @@
+diff --git a/after/src/budget.ts b/after/src/budget.ts
+new file mode 100644
+index 0000000..fd0c82f
+--- /dev/null
++++ b/after/src/budget.ts
+@@ -0,0 +1,5 @@
++import { normalizeLimit } from './limits.ts';
++
++export function remaining(limit: number, used: number): number {
++  return Math.max(0, normalizeLimit(limit) - Math.max(0, Math.floor(used)))
++}

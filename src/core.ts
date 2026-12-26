@@ -1,0 +1,329 @@
+export type Stage = 'plan' | 'build' | 'repair' | 'review'
+export type Route = { platform: string; binding: string }
+export type Target = Route & { provider: string; model: string }
+export type Spec = {
+  task: string
+  routes: Partial<Record<Stage, Route>>
+  maxRepairs: number
+  quick?: boolean
+  review?: boolean
+  maxCalls?: number
+  lab?: boolean
+  rule?: string
+  requireApproval?: boolean
+  outputLimits?: Partial<Record<Stage, number>>
+  editMode?: 'edits' | 'full'
+}
+export type Report = {
+  passed: boolean
+  failures: string[]
+  count: number
+  version: string
+  diagnostics?: string[]
+  reasons?: string[]
+}
+export type ResponseReceipt = {
+  confirmed: string
+  observed?: string
+  session: string
+  estimate?: number
+  requests?: number
+  evidence?: string
+  agentRequests?: number
+  selection?: string
+  usage?: { input?: number; output?: number }
+}
+export interface Adapter {
+  catalog(): Target[]
+  execute(
+    stage: Stage,
+    target: Target,
+    input: unknown,
+    signal: AbortSignal,
+    receive?: (receipt: ResponseReceipt) => void
+  ): Promise<ResponseReceipt & { output: any }>
+}
+export interface Workspace {
+  write(stage: Stage, change: any, token: string): string
+  snapshot(): { version: string; code: string }
+  changedFiles?(): string[]
+}
+export interface TaskDefinition {
+  proposeChecks?: boolean
+  criteria: string[]
+  files: string[]
+  context?: unknown
+  validatePlan?(output: unknown): void
+  syncApproval?(): void
+  restoredSteps?: string[]
+}
+export interface Verifier {
+  check(version: string, signal: AbortSignal): Promise<Report>
+}
+export interface Store {
+  save(run: Run): void
+  approve?(run: Run, signal: AbortSignal): Promise<boolean>
+}
+export type Run = {
+  id: string
+  spec: Spec
+  status: string
+  events: any[]
+  started: number
+  ended?: number
+  owner?: number
+  project?: string
+  patchSha256?: string
+  feedbackSha256?: string
+  deliveryError?: string
+  recoveredAt?: number
+  parent?: string
+  contractSha256?: string
+  inputVersion?: string
+  base?: string
+  receipts?: { stage: string; model: string; provider: string; at: number }[]
+}
+
+export function resolve(spec: Spec, adapter: Pick<Adapter, 'catalog'>) {
+  if (
+    typeof spec?.task !== 'string' ||
+    !spec.task.trim() ||
+    spec.task.length > 4000 ||
+    ![0, 1].includes(spec.maxRepairs) ||
+    ![undefined, 1, 2, 3, 4].includes(spec.maxCalls) ||
+    (spec.quick && spec.requireApproval) ||
+    [spec.quick, spec.review, spec.requireApproval].some(
+      (x) => x !== undefined && typeof x !== 'boolean'
+    )
+  )
+    throw Error('invalid_spec')
+  const stages: Stage[] = ['build']
+  if (!spec.quick) stages.unshift('plan')
+  if (spec.maxRepairs) stages.push('repair')
+  if (spec.review !== false) stages.push('review')
+  const targets = new Map<Stage, Target>()
+  for (const stage of stages) {
+    const route = spec.routes?.[stage] ?? (stage === 'repair' ? spec.routes?.build : null)
+    const matches = adapter
+      .catalog()
+      .filter((t) => t.platform === route?.platform && t.binding === route?.binding)
+    if (matches.length !== 1) throw Error('missing_' + stage)
+    targets.set(stage, { ...matches[0] })
+  }
+  return targets
+}
+export const criteria = ['正常加分', '暂停不加分', '重开清零']
+export async function runFlow(
+  run: Run,
+  agent: Adapter,
+  workspace: Workspace,
+  verifier: Verifier,
+  store: Store,
+  signal: AbortSignal,
+  checkpoint?: { version: string; repairs: number },
+  definition: TaskDefinition = { criteria, files: ['score.mjs'] }
+) {
+  const { spec } = run
+  const targets = resolve(spec, agent)
+  const token = run.id
+  let event: any
+  function start(stage: string, target?: Target) {
+    signal.throwIfAborted()
+    event = { stage, target, at: Date.now(), state: 'running' }
+    run.events.push(event)
+    store.save(run)
+  }
+  function end(state: string) {
+    Object.assign(event, { state, ms: Date.now() - event.at })
+    store.save(run)
+  }
+  async function ask(stage: Stage, input: unknown) {
+    if (run.events.filter((e) => e.target).length >= (spec.maxCalls ?? 4)) throw Error('budget')
+    const target = targets.get(stage)!
+    start(stage, target)
+    const record = (receipt: ResponseReceipt) => {
+      const {
+        confirmed,
+        observed,
+        session,
+        estimate,
+        requests,
+        usage,
+        evidence,
+        agentRequests,
+        selection
+      } = receipt
+      Object.assign(event, {
+        confirmed,
+        observed,
+        session,
+        estimate,
+        requests,
+        usage,
+        evidence,
+        agentRequests,
+        selection
+      })
+    }
+    const result = await agent.execute(stage, { ...target }, structuredClone(input), signal, record)
+    signal.throwIfAborted()
+    record(result)
+    const { confirmed, observed } = result
+    const prepared =
+      target.platform === 'dsh-api' &&
+      result.evidence === 'dsh_prepared_call' &&
+      observed === undefined &&
+      result.selection === JSON.stringify([target.provider, target.model])
+    if (confirmed !== target.model || (!prepared && observed !== target.model)) throw Error('route')
+    return result.output
+  }
+  async function work() {
+    const { criteria, files, context } = definition
+    if (
+      (!criteria.length && !(definition.proposeChecks && spec.requireApproval && targets.has('plan'))) ||
+      !files.length
+    )
+      throw Error('empty contract')
+    let plan = { goal: spec.task, files, criteria, questions: [], token, context }
+    if (!checkpoint && targets.has('plan')) {
+      if (definition.restoredSteps) start('restore')
+      const p = definition.restoredSteps
+        ? { ...plan, steps: definition.restoredSteps }
+        : await ask('plan', { task: spec.task, criteria, token, files, context })
+      if (
+        p?.token !== token ||
+        p.goal !== spec.task ||
+        JSON.stringify(p.files) !== JSON.stringify(files) ||
+        JSON.stringify(p.criteria) !== JSON.stringify(criteria) ||
+        JSON.stringify(p.questions) !== '[]'
+      )
+        throw Error('plan')
+      definition.validatePlan?.(p)
+      if (!criteria.length) throw Error('empty contract')
+      if (definition.validatePlan) plan = { ...plan, ...{ steps: p.steps } }
+      event.plan = {
+        files: plan.files,
+        criteria: plan.criteria,
+        steps: definition.validatePlan ? p.steps : undefined
+      }
+      end('completed')
+      if (spec.requireApproval) {
+        if (!store.approve) throw Error('approval unavailable')
+        run.status = 'awaiting_approval'
+        start('approval')
+        const approved = await store.approve(run, signal)
+        signal.throwIfAborted()
+        if (approved) definition.syncApproval?.()
+        run.status = 'running'
+        end(approved ? 'completed' : 'rejected')
+        if (!approved) return 'rejected'
+      }
+    }
+    let change = checkpoint ? null : await ask('build', { plan })
+    let version = checkpoint?.version
+    for (let i = checkpoint?.repairs ?? 0; ; i++) {
+      if (!version) {
+        version = workspace.write(i ? 'repair' : 'build', change, token)
+        const previous = run.events.findLast((e) => e.version)?.version
+        Object.assign(event, {
+          version,
+          file: files[0],
+          files: workspace.changedFiles?.() ?? files,
+          diff: previous === version ? 'unchanged' : i ? 'modified' : 'added'
+        })
+        end('completed')
+      }
+      start('check')
+      const report = await verifier.check(version, signal)
+      signal.throwIfAborted()
+      const snapshot = workspace.snapshot()
+      if (
+        snapshot.version !== version ||
+        report.version !== version ||
+        report.count !== criteria.length ||
+        !Array.isArray(report.failures) ||
+        report.failures.some((f) => !criteria.includes(f)) ||
+        report.passed !== (report.failures.length === 0)
+      )
+        throw Error('report')
+      event.report = report
+      end(report.passed ? 'passed' : 'failed')
+      if (report.passed) {
+        if (!targets.has('review')) return 'passed'
+        const v = await ask('review', { plan, snapshot, report })
+        if (typeof v?.accepted !== 'boolean') throw Error('verdict')
+        if (definition.validatePlan && typeof v.reason === 'string')
+          event.reason = v.reason.slice(0, 300)
+        end(v.accepted ? 'completed' : 'blocked')
+        return v.accepted ? 'passed' : 'needs_review'
+      }
+      if (i >= spec.maxRepairs) return 'needs_review'
+      change = await ask('repair', {
+        criteria,
+        failures: report.failures,
+        ...(report.reasons ? { reasons: report.reasons } : {}),
+        code: snapshot.code,
+        ...(report.diagnostics ? { diagnostics: report.diagnostics } : {})
+      })
+      version = undefined
+    }
+  }
+  run.status = 'running'
+  try {
+    run.status = await work()
+  } catch (error) {
+    const rejected =
+      definition.proposeChecks &&
+      event?.requests === 1 &&
+      error instanceof Error &&
+      ['invalid_edit', 'ambiguous_edit', 'overlapping_edit', 'malformed_output', 'no_change'].includes(
+        error.message
+      )
+    const uncertain =
+      event?.state === 'running' &&
+      ['build', 'repair'].includes(event.stage) &&
+      !signal.aborted &&
+      !rejected
+    run.status = uncertain
+      ? 'reconcile'
+      : signal.aborted
+        ? 'cancelled'
+        : error instanceof Error && error.message === 'budget'
+          ? 'budget_reached'
+          : event?.stage === 'check'
+            ? 'verification_error'
+            : 'blocked'
+    if (event?.state === 'running') {
+      const known = [
+        'plan',
+        'report',
+        'verdict',
+        'route',
+        'transport',
+        'selection',
+        'catalog',
+        'stop',
+        'invalid_edit',
+        'ambiguous_edit',
+        'overlapping_edit',
+        'no_change',
+        'invalid_plan',
+        'invalid_checks',
+        'duplicate_case',
+        'invalid_check',
+        'invalid_review',
+        'timeout',
+        'malformed_output',
+        'model_unavailable',
+        'policy',
+        'conflict'
+      ]
+      event.errorCode =
+        error instanceof Error && known.includes(error.message) ? error.message : run.status
+      end(run.status)
+    }
+  }
+  run.ended = Date.now()
+  store.save(run)
+  return run
+}

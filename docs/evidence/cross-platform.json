@@ -1,0 +1,118 @@
+{
+  "id": "7bf9785f-2b62-43b7-9c7d-4d492446ac67",
+  "name": "cross-platform.json",
+  "status": "passed",
+  "base": "9db31240dfbfee834ba5e327dc200854d88924c318920d3b2a554d40c99b6f9e",
+  "patchSha256": "bfccc31ecfffe993420efc684187ad0ee48033893ed0bef028e1a7575ed8b9c4",
+  "ms": 45758,
+  "events": [
+    {
+      "stage": "plan",
+      "target": {
+        "platform": "dsh",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 211,
+        "output": 98
+      },
+      "agentRequests": 1,
+      "requests": 1,
+      "ms": 5817,
+      "evidence": "acp_local_gateway"
+    },
+    {
+      "stage": "build",
+      "target": {
+        "platform": "opencode",
+        "provider": "Qwen",
+        "binding": "1.5",
+        "model": "Qwen2.5-Coder-1.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-1.5B-Instruct",
+      "usage": {
+        "input": 280,
+        "output": 111
+      },
+      "agentRequests": 2,
+      "requests": 1,
+      "ms": 8751,
+      "evidence": "acp_local_gateway",
+      "version": "b22962fab70ef35febac7cbcdb0c63412a5c650c94eb640be5f5ccd7635681ca"
+    },
+    {
+      "stage": "check",
+      "state": "failed",
+      "ms": 150,
+      "report": {
+        "passed": false,
+        "count": 5,
+        "failures": [
+          "ignore unrelated returns",
+          "ignore nonmatching SKUs",
+          "trim and fold case on both row and query",
+          "sum matching rows and account for returns"
+        ],
+        "version": "b22962fab70ef35febac7cbcdb0c63412a5c650c94eb640be5f5ccd7635681ca"
+      }
+    },
+    {
+      "stage": "repair",
+      "target": {
+        "platform": "dsh",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 334,
+        "output": 95
+      },
+      "agentRequests": 1,
+      "requests": 1,
+      "ms": 15639,
+      "evidence": "acp_local_gateway",
+      "version": "53426de6b8c2c31439b1f0757d61e1a1d0955be5c6c5f5be67f7639271769519"
+    },
+    {
+      "stage": "check",
+      "state": "passed",
+      "ms": 158,
+      "report": {
+        "passed": true,
+        "count": 5,
+        "failures": [],
+        "version": "53426de6b8c2c31439b1f0757d61e1a1d0955be5c6c5f5be67f7639271769519"
+      }
+    },
+    {
+      "stage": "review",
+      "target": {
+        "platform": "opencode",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 362,
+        "output": 71
+      },
+      "agentRequests": 2,
+      "requests": 1,
+      "ms": 15019,
+      "evidence": "acp_local_gateway"
+    }
+  ],
+  "files": {
+    "src/stock.js": "import { normalizeSku } from './sku.js';\n\nexport function quantityFor(rows, sku) {\n  const normalizedSku = normalizeSku(sku);\n  let sum = 0;\n\n  for (const row of rows) {\n    const normalizedRowSku = normalizeSku(row.sku);\n    if (normalizedRowSku === normalizedSku) {\n      sum += row.quantity;\n    }\n  }\n\n  return sum;\n}\n"
+  }
+}

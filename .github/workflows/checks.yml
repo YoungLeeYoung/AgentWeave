@@ -1,0 +1,32 @@
+name: AgentWeave regression
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.3'
+      - name: Install development tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: npm run typecheck
+      - run: node --test
+      - run: node demo.mjs
+      - run: node probe.mjs mock 77c4e276e122 3c9e9544c76c
+      - run: node cli.ts examples/game.json
+      - run: node experiment.ts

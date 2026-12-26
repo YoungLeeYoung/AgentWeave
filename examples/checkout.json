@@ -1,0 +1,73 @@
+{
+  "root": "checkout",
+  "read": [],
+  "write": ["src/pricing.js"],
+  "spec": {
+    "task": "Preserve the existing subtotal(items) function exactly. Add a named export function total(items, discountPercent = 0) in src/pricing.js. Return subtotal after discount as integer cents, rounded with Math.round. Clamp the discount percentage to 0 through 100. Use the exact integer formula round(S * (100 - D) / 100), where S is subtotal in cents and D is clamped percent. Do not compute a fractional discount first. Do not modify items.",
+    "maxRepairs": 1,
+    "routes": {
+      "plan": { "platform": "llama.cpp", "binding": "0.5" },
+      "build": { "platform": "llama.cpp", "binding": "1.5" },
+      "repair": { "platform": "llama.cpp", "binding": "3" },
+      "review": { "platform": "llama.cpp", "binding": "0.5" }
+    }
+  },
+  "checks": [
+    {
+      "name": "keep existing subtotal",
+      "file": "src/pricing.js",
+      "fn": "subtotal",
+      "args": [[{ "price": 200, "quantity": 3 }]],
+      "expected": 600
+    },
+    { "name": "empty cart", "file": "src/pricing.js", "fn": "total", "args": [[]], "expected": 0 },
+    {
+      "name": "default zero discount",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [[{ "price": 125, "quantity": 3 }]],
+      "expected": 375
+    },
+    {
+      "name": "apply percentage to all line items",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [
+        [
+          { "price": 90, "quantity": 2 },
+          { "price": 20, "quantity": 1 }
+        ],
+        25
+      ],
+      "expected": 150
+    },
+    {
+      "name": "round fractional cents",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [[{ "price": 101, "quantity": 1 }], 50],
+      "expected": 51
+    },
+    {
+      "name": "clamp below zero",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [[{ "price": 180, "quantity": 1 }], -10],
+      "expected": 180
+    },
+    {
+      "name": "clamp above 100",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [[{ "price": 180, "quantity": 2 }], 120],
+      "expected": 0
+    },
+    {
+      "name": "Use integer math: keep discount as a whole percent. Multiply subtotal by (100 minus clamped percent), THEN divide by 100 and round. Never use 1 minus a fraction.",
+      "file": "src/pricing.js",
+      "fn": "total",
+      "args": [[{ "price": 5, "quantity": 1 }], 90],
+      "expected": 1
+    }
+  ]
+}

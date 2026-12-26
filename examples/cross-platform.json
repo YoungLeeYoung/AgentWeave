@@ -1,0 +1,104 @@
+{
+  "root": "inventory",
+  "read": ["src/sku.js"],
+  "write": ["src/stock.js"],
+  "spec": {
+    "task": "Create src/stock.js as an ES module. Import the existing named normalizeSku from './sku.js'. Export a named function quantityFor(rows, sku) that returns the sum of row.quantity for every row whose row.sku matches sku after normalizeSku on both sides. Return zero if none match. Skip all non-matching rows regardless of sign. A matching negative quantity reduces the sum. Do not mutate rows.",
+    "maxRepairs": 1,
+    "routes": {
+      "plan": {
+        "platform": "dsh",
+        "binding": "0.5"
+      },
+      "build": {
+        "platform": "opencode",
+        "binding": "1.5"
+      },
+      "repair": {
+        "platform": "dsh",
+        "binding": "3"
+      },
+      "review": {
+        "platform": "opencode",
+        "binding": "3"
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "ignore unrelated returns",
+      "file": "src/stock.js",
+      "fn": "quantityFor",
+      "args": [
+        [
+          {
+            "sku": "OTHER",
+            "quantity": -7
+          }
+        ],
+        "A"
+      ],
+      "expected": 0
+    },
+    {
+      "name": "no inventory",
+      "file": "src/stock.js",
+      "fn": "quantityFor",
+      "args": [[], "A"],
+      "expected": 0
+    },
+    {
+      "name": "ignore nonmatching SKUs",
+      "file": "src/stock.js",
+      "fn": "quantityFor",
+      "args": [
+        [
+          {
+            "sku": "AA",
+            "quantity": 5
+          }
+        ],
+        "A"
+      ],
+      "expected": 0
+    },
+    {
+      "name": "trim and fold case on both row and query",
+      "file": "src/stock.js",
+      "fn": "quantityFor",
+      "args": [
+        [
+          {
+            "sku": " abc ",
+            "quantity": 3
+          }
+        ],
+        " ABC"
+      ],
+      "expected": 3
+    },
+    {
+      "name": "sum matching rows and account for returns",
+      "file": "src/stock.js",
+      "fn": "quantityFor",
+      "args": [
+        [
+          {
+            "sku": "AA",
+            "quantity": 5
+          },
+          {
+            "sku": "BB",
+            "quantity": 3
+          },
+          {
+            "sku": "aa",
+            "quantity": -2
+          }
+        ],
+        "Aa"
+      ],
+      "expected": 3
+    }
+  ]
+}

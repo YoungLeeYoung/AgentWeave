@@ -1,0 +1,85 @@
+{
+  "root": "invoice",
+  "read": [],
+  "write": ["src/tax.js", "src/invoice.js"],
+  "spec": {
+    "task": "Implement both JavaScript ES modules. In src/tax.js export a named function tax(cents, percent) that returns Math.round(cents * percent / 100). In src/invoice.js import { tax } from './tax.js', preserve the existing exported net(lines) exactly, and add a named export gross(lines, percent) that returns net(lines) plus tax(net(lines), percent). Round tax once on the whole invoice. Lines are integer cents. Do not modify lines.",
+    "maxRepairs": 1,
+    "routes": {
+      "plan": {
+        "platform": "llama.cpp",
+        "binding": "0.5"
+      },
+      "build": {
+        "platform": "llama.cpp",
+        "binding": "1.5"
+      },
+      "repair": {
+        "platform": "llama.cpp",
+        "binding": "3"
+      },
+      "review": {
+        "platform": "llama.cpp",
+        "binding": "3"
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "round tax once",
+      "file": "src/tax.js",
+      "fn": "tax",
+      "args": [25, 10],
+      "expected": 3
+    },
+    {
+      "name": "zero rate",
+      "file": "src/tax.js",
+      "fn": "tax",
+      "args": [350, 0],
+      "expected": 0
+    },
+    {
+      "name": "ordinary rate",
+      "file": "src/tax.js",
+      "fn": "tax",
+      "args": [300, 12],
+      "expected": 36
+    },
+    {
+      "name": "keep legacy net",
+      "file": "src/invoice.js",
+      "fn": "net",
+      "args": [[120, 300, -10]],
+      "expected": 410
+    },
+    {
+      "name": "empty invoice",
+      "file": "src/invoice.js",
+      "fn": "gross",
+      "args": [[], 5],
+      "expected": 0
+    },
+    {
+      "name": "total with tax",
+      "file": "src/invoice.js",
+      "fn": "gross",
+      "args": [[100, 250], 12],
+      "expected": 392
+    },
+    {
+      "name": "combine before rounding",
+      "file": "src/invoice.js",
+      "fn": "gross",
+      "args": [[5, 5], 10],
+      "expected": 11
+    },
+    {
+      "name": "credit line",
+      "file": "src/invoice.js",
+      "fn": "gross",
+      "args": [[100, -20], 25],
+      "expected": 100
+    }
+  ]
+}

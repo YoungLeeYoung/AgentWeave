@@ -1,0 +1,5 @@
+source,group,total,success,first_pass,repairs,manual,median_ms,total_estimate,estimate_per_success,actual_missing_ratio
+simulation,A,6,3,3,0,3,241,0.18,0.0600,1
+simulation,B,6,3,3,0,3,235.5,0.06,0.0200,1
+simulation,C,6,6,3,3,0,681.5,0.63,0.1050,1
+simulation,D,6,6,3,3,0,668.5,0.45,0.0750,1

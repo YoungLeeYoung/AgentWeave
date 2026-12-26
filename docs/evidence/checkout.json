@@ -1,0 +1,79 @@
+{
+  "id": "af2bbd82-d400-4a5f-b678-ed27598d4ff2",
+  "name": "checkout.json",
+  "status": "passed",
+  "base": "6e457183437e189a3e41860feb5e23ac0f7fa8bd590085f7d902644ac43f87b2",
+  "patchSha256": "ba08faec3742edfab3009ae475e9482c924552bd33c13ab2305948f02ef03890",
+  "ms": 13994,
+  "events": [
+    {
+      "stage": "plan",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 283,
+        "output": 121
+      },
+      "requests": 1,
+      "ms": 3745,
+      "evidence": "model_response"
+    },
+    {
+      "stage": "build",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "1.5",
+        "model": "Qwen2.5-Coder-1.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-1.5B-Instruct",
+      "usage": {
+        "input": 326,
+        "output": 110
+      },
+      "requests": 1,
+      "ms": 6679,
+      "evidence": "model_response",
+      "version": "2a961e38b47cbe2102e5c9b40cdbc9618da9772f2351d15cf949a17be846db33"
+    },
+    {
+      "stage": "check",
+      "state": "passed",
+      "ms": 149,
+      "report": {
+        "passed": true,
+        "count": 8,
+        "failures": [],
+        "version": "2a961e38b47cbe2102e5c9b40cdbc9618da9772f2351d15cf949a17be846db33"
+      }
+    },
+    {
+      "stage": "review",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 359,
+        "output": 85
+      },
+      "requests": 1,
+      "ms": 3212,
+      "evidence": "model_response"
+    }
+  ],
+  "files": {
+    "src/pricing.js": "export function subtotal(items) {\n  return items.reduce((sum, item) => sum + item.price * item.quantity, 0)\n}\nexport function total(items, discountPercent = 0) {\n  const clampedDiscount = Math.max(0, Math.min(100, discountPercent));\n  return Math.round(subtotal(items) * (100 - clampedDiscount) / 100);\n}\n"
+  }
+}

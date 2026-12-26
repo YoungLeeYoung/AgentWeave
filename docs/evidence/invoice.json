@@ -1,0 +1,116 @@
+{
+  "id": "8d3b6262-2ae8-4b97-b6df-79989ec32989",
+  "name": "invoice.json",
+  "status": "passed",
+  "base": "1dd97c74033fb81b32d79338a8b0716c649380feb27b6b54a9bdcf8c56cb1634",
+  "patchSha256": "d62d6e4d42f8c2363089eaae1d75bcf707f69b220c735206b1e314c57f9818d0",
+  "ms": 40806,
+  "events": [
+    {
+      "stage": "plan",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 234,
+        "output": 130
+      },
+      "requests": 1,
+      "ms": 3417,
+      "evidence": "model_response"
+    },
+    {
+      "stage": "build",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "1.5",
+        "model": "Qwen2.5-Coder-1.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-1.5B-Instruct",
+      "usage": {
+        "input": 339,
+        "output": 83
+      },
+      "requests": 1,
+      "ms": 5979,
+      "evidence": "model_response",
+      "version": "b43a3c13224afd7d1d55d0431e2cca7a6cc4170bec4257d96b9e6630951984a0"
+    },
+    {
+      "stage": "check",
+      "state": "failed",
+      "ms": 147,
+      "report": {
+        "passed": false,
+        "count": 8,
+        "failures": [
+          "keep legacy net",
+          "empty invoice",
+          "total with tax",
+          "combine before rounding",
+          "credit line"
+        ],
+        "version": "b43a3c13224afd7d1d55d0431e2cca7a6cc4170bec4257d96b9e6630951984a0"
+      }
+    },
+    {
+      "stage": "repair",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 329,
+        "output": 151
+      },
+      "requests": 1,
+      "ms": 15768,
+      "evidence": "model_response",
+      "version": "daea4300a1c7425e45b5e1a25f73d8ca4f7072b8dd83c8efa7cb02241af9bcd7"
+    },
+    {
+      "stage": "check",
+      "state": "passed",
+      "ms": 224,
+      "report": {
+        "passed": true,
+        "count": 8,
+        "failures": [],
+        "version": "daea4300a1c7425e45b5e1a25f73d8ca4f7072b8dd83c8efa7cb02241af9bcd7"
+      }
+    },
+    {
+      "stage": "review",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 386,
+        "output": 108
+      },
+      "requests": 1,
+      "ms": 14913,
+      "evidence": "model_response"
+    }
+  ],
+  "files": {
+    "src/tax.js": "export function tax(cents, percent) { return Math.round(cents * percent / 100); }",
+    "src/invoice.js": "import { tax } from './tax.js';\n\nexport function net(lines) {\n  return lines.reduce((sum, cents) => sum + cents, 0);\n}\n\nexport function gross(lines, percent) {\n  const netAmount = net(lines);\n  const taxAmount = tax(netAmount, percent);\n  return netAmount + taxAmount;\n}"
+  }
+}

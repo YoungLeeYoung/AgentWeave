@@ -1,0 +1,71 @@
+{
+  "root": "budget",
+  "read": ["src/limits.ts"],
+  "write": ["src/budget.ts"],
+  "spec": {
+    "task": "Create src/budget.ts. Import the existing named function normalizeLimit from './limits.ts'. Export function remaining(limit: number, used: number): number. Return Math.max(0, normalizeLimit(limit) - Math.max(0, Math.floor(used))). Do not redefine normalizeLimit.",
+    "maxRepairs": 1,
+    "routes": {
+      "plan": {
+        "platform": "llama.cpp",
+        "binding": "0.5"
+      },
+      "build": {
+        "platform": "llama.cpp",
+        "binding": "1.5"
+      },
+      "repair": {
+        "platform": "llama.cpp",
+        "binding": "3"
+      },
+      "review": {
+        "platform": "llama.cpp",
+        "binding": "3"
+      }
+    }
+  },
+  "checks": [
+    {
+      "name": "remaining allowance",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [4, 1],
+      "expected": 3
+    },
+    {
+      "name": "cannot go below zero",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [3, 5],
+      "expected": 0
+    },
+    {
+      "name": "cap at four",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [90, 1],
+      "expected": 3
+    },
+    {
+      "name": "negative usage ignored",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [3, -2],
+      "expected": 3
+    },
+    {
+      "name": "floor before subtracting",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [3.8, 1.9],
+      "expected": 2
+    },
+    {
+      "name": "negative limit",
+      "file": "src/budget.ts",
+      "fn": "remaining",
+      "args": [-1, 0],
+      "expected": 0
+    }
+  ]
+}

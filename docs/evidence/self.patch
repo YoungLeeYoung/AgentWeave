@@ -1,0 +1,26 @@
+diff --git a/after/src/usage.mjs b/after/src/usage.mjs
+new file mode 100644
+index 0000000..c0f8cbb
+--- /dev/null
++++ b/after/src/usage.mjs
+@@ -0,0 +1,20 @@
++// src/usage.mjs
++export function summarizeUsage(events) {
++  const result = {
++    calls: 0,
++    input: 0,
++    output: 0,
++    gateway: 0
++  };
++
++  for (const event of events) {
++    if (event.evidence === "model_response" || event.evidence === "acp_local_gateway") {
++      result.calls += event.requests || 0;
++      result.input += event.usage?.input || 0;
++      result.output += event.usage?.output || 0;
++      result.gateway += event.agentRequests || 0;
++    }
++  }
++
++  return result;
++}

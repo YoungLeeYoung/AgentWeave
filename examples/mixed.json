@@ -1,0 +1,12 @@
+{
+  "task": "做一个网页接星星小游戏，接到一颗加 10 分，暂停期间碰到星星不加分。",
+  "lab": true,
+  "routes": {
+    "plan":   { "platform": "dsh", "binding": "planner" },
+    "build":  { "platform": "dsh", "binding": "coder" },
+    "repair": { "platform": "dsh", "binding": "coder" },
+    "review": { "platform": "opencode", "binding": "reviewer" }
+  },
+  "maxRepairs": 1,
+  "maxCalls": 4
+}

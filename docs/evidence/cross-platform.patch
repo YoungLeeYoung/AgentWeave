@@ -1,0 +1,21 @@
+diff --git a/after/src/stock.js b/after/src/stock.js
+new file mode 100644
+index 0000000..a1f7631
+--- /dev/null
++++ b/after/src/stock.js
+@@ -0,0 +1,15 @@
++import { normalizeSku } from './sku.js';
++
++export function quantityFor(rows, sku) {
++  const normalizedSku = normalizeSku(sku);
++  let sum = 0;
++
++  for (const row of rows) {
++    const normalizedRowSku = normalizeSku(row.sku);
++    if (normalizedRowSku === normalizedSku) {
++      sum += row.quantity;
++    }
++  }
++
++  return sum;
++}

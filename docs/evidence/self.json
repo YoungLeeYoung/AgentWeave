@@ -1,0 +1,115 @@
+{
+  "id": "06a0ee13-6d11-47d7-9647-67e12d78d86c",
+  "name": "self.json",
+  "status": "passed",
+  "base": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "patchSha256": "479a767800494fd963d0ea5d31bf0c05151f9d5b6e97eeec0b9daa0a88b6e431",
+  "ms": 39283,
+  "events": [
+    {
+      "stage": "plan",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 186,
+        "output": 106
+      },
+      "requests": 1,
+      "ms": 3055,
+      "evidence": "model_response"
+    },
+    {
+      "stage": "build",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "1.5",
+        "model": "Qwen2.5-Coder-1.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-1.5B-Instruct",
+      "usage": {
+        "input": 267,
+        "output": 136
+      },
+      "requests": 1,
+      "ms": 7519,
+      "evidence": "model_response",
+      "version": "ea59aa5623d2165cca025aae9e9652c1b4adb0d70202375e2c91616b4840ac5d"
+    },
+    {
+      "stage": "check",
+      "state": "failed",
+      "ms": 162,
+      "report": {
+        "passed": false,
+        "count": 7,
+        "failures": [
+          "absent request count contributes zero",
+          "simulation excluded",
+          "local generation",
+          "deduplicated ACP requests",
+          "mixed stages"
+        ],
+        "version": "ea59aa5623d2165cca025aae9e9652c1b4adb0d70202375e2c91616b4840ac5d"
+      }
+    },
+    {
+      "stage": "repair",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 500,
+        "output": 136
+      },
+      "requests": 1,
+      "ms": 16037,
+      "evidence": "model_response",
+      "version": "5f23bcdb13e4f19afc3cf7146f46b47de112bb4b76a46a052a666d77c545b102"
+    },
+    {
+      "stage": "check",
+      "state": "passed",
+      "ms": 173,
+      "report": {
+        "passed": true,
+        "count": 7,
+        "failures": [],
+        "version": "5f23bcdb13e4f19afc3cf7146f46b47de112bb4b76a46a052a666d77c545b102"
+      }
+    },
+    {
+      "stage": "review",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 393,
+        "output": 87
+      },
+      "requests": 1,
+      "ms": 12076,
+      "evidence": "model_response"
+    }
+  ],
+  "files": {
+    "src/usage.mjs": "// src/usage.mjs\nexport function summarizeUsage(events) {\n  const result = {\n    calls: 0,\n    input: 0,\n    output: 0,\n    gateway: 0\n  };\n\n  for (const event of events) {\n    if (event.evidence === \"model_response\" || event.evidence === \"acp_local_gateway\") {\n      result.calls += event.requests || 0;\n      result.input += event.usage?.input || 0;\n      result.output += event.usage?.output || 0;\n      result.gateway += event.agentRequests || 0;\n    }\n  }\n\n  return result;\n}\n"
+  }
+}

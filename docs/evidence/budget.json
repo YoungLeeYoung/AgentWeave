@@ -1,0 +1,79 @@
+{
+  "id": "fac2baef-5b0a-47bb-aecc-61d2ad125fa6",
+  "name": "budget.json",
+  "status": "passed",
+  "base": "55e574384111b7da9ce29b560c726f0b98deeacf98d13d736e7095dadf2364a1",
+  "patchSha256": "5163cbc00c7f72c31070b48306d80dadd337270b73bdf79a5d2581d2f55f9b46",
+  "ms": 18561,
+  "events": [
+    {
+      "stage": "plan",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "0.5",
+        "model": "Qwen2.5-Coder-0.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-0.5B-Instruct",
+      "usage": {
+        "input": 206,
+        "output": 86
+      },
+      "requests": 1,
+      "ms": 2875,
+      "evidence": "model_response"
+    },
+    {
+      "stage": "build",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "1.5",
+        "model": "Qwen2.5-Coder-1.5B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-1.5B-Instruct",
+      "usage": {
+        "input": 266,
+        "output": 69
+      },
+      "requests": 1,
+      "ms": 5101,
+      "evidence": "model_response",
+      "version": "cf5404bccf7c1da8b54c303a33a35abea731757e53515d70eaecc0748854ff3f"
+    },
+    {
+      "stage": "check",
+      "state": "passed",
+      "ms": 487,
+      "report": {
+        "passed": true,
+        "count": 6,
+        "failures": [],
+        "version": "cf5404bccf7c1da8b54c303a33a35abea731757e53515d70eaecc0748854ff3f"
+      }
+    },
+    {
+      "stage": "review",
+      "target": {
+        "platform": "llama.cpp",
+        "provider": "Qwen",
+        "binding": "3",
+        "model": "Qwen2.5-Coder-3B-Instruct"
+      },
+      "state": "completed",
+      "observed": "Qwen2.5-Coder-3B-Instruct",
+      "usage": {
+        "input": 294,
+        "output": 66
+      },
+      "requests": 1,
+      "ms": 9828,
+      "evidence": "model_response"
+    }
+  ],
+  "files": {
+    "src/budget.ts": "import { normalizeLimit } from './limits.ts';\n\nexport function remaining(limit: number, used: number): number {\n  return Math.max(0, normalizeLimit(limit) - Math.max(0, Math.floor(used)))\n}\n"
+  }
+}
