@@ -20,9 +20,81 @@ test('desktop profile registration is idempotent and removable without disturbin
   setup(dir, 'install')
   assert.equal(setup(dir, 'check'), 'installed')
   assert.equal(setup(dir, 'install'), 'already installed')
+  const installed = readFileSync(file, 'utf8')
+  writeFileSync(file, installed.replace(/    - id: agentweave-sidebar\n      name: [^\n]+\n/, ''))
+  assert.equal(setup(dir, 'check'), 'migration required')
+  setup(dir, 'install')
+  assert.equal(readFileSync(file, 'utf8'), installed)
   writeFileSync(file, '- id: later\n', { flag: 'a' })
   setup(dir, 'remove')
   assert.equal(readFileSync(file, 'utf8'), original + '\n- id: later\n')
+})
+test('composer requires an owner and a matching live local workspace', async (t) => {
+  let handler
+  const root = temp(t)
+  const agents = new Map([['a', { session: { id: 'a' } }]])
+  apply(
+    {
+      commands: { register() {} },
+      workingDirectory: { host: () => false, get: () => root },
+      on(name, close) {
+        if (name === 'dispose') t.after(close)
+      },
+      inject(services, start) {
+        start({
+          effect: (fn) => fn(),
+          agents,
+          webServer: {
+            register(route) {
+              assert.equal(route.auth, 'required')
+              handler = route.handler
+            }
+          }
+        })
+      }
+    },
+    { root }
+  )
+  async function call(data, kind = 'owner', id = 'a', origin = 'http://127.0.0.1:9000') {
+    let status, result
+    await handler(
+      {
+        method: 'POST',
+        headers: {
+          host: '127.0.0.1:9000',
+          origin,
+          'x-agentweave-session': id,
+          'x-agentweave-composer': '1'
+        },
+        setEncoding() {},
+        async *[Symbol.asyncIterator]() {
+          yield JSON.stringify(data)
+        }
+      },
+      {
+        setHeader() {},
+        writeHead(s) {
+          status = s
+        },
+        end(body) {
+          result = body && JSON.parse(body)
+        }
+      },
+      { principal: { kind } }
+    )
+    return { status, result }
+  }
+  const state = { op: 'state' }
+  assert.equal((await call(state, 'guest')).status, 403)
+  assert.equal((await call(state, 'owner', 'a', 'https://external.invalid')).status, 403)
+  assert.equal((await call(state, 'owner', 'missing')).status, 409)
+  assert.equal((await call(state)).result.cwd, root)
+  assert.match(
+    (await call({ op: 'preview', mode: 'project', task: 'x', cwd: join(root, 'other') })).result.error,
+    /工作区/
+  )
+  assert.match((await call({ op: 'confirm' })).result.error, /核对/)
+  assert.match((await call({ op: 'delete' })).result.error, /不支持/)
 })
 test('slash command reports regressions without exposing task text or source', async (t) => {
   const root = temp(t),

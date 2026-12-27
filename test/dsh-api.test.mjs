@@ -24,6 +24,25 @@ function service(events, changes = {}) {
   }
 }
 const finish = { type: 'finish', reason: { kind: 'stop' } }
+test('automatic mode omits maxTokens and accepts DSH-selected limits above the old cap', async () => {
+  for (const resolved of [undefined, 32768]) {
+    const llm = service([], {
+      prepareCall: async (config) => {
+        assert.equal(Object.hasOwn(config, 'maxTokens'), false)
+        return {
+          config: resolved ? { ...config, maxTokens: resolved } : config,
+          async *stream(options) {
+            assert.equal(options.maxTokens, resolved)
+            assert.equal(Object.hasOwn(options, 'maxTokens'), !!resolved)
+            yield { type: 'text-delta', text: '{}', index: 0 }
+            yield finish
+          }
+        }
+      }
+    })
+    await generate(llm, route, { ...input, maxTokens: 'auto' }, 's', signal)
+  }
+})
 test('stage output limits are session scoped, cannot silently expand or suppress required stages', async () => {
   const cmd = desktop(service([]), {})
   assert.match(await cmd('a', 'limits 1024 8192 0 2048'), /返工 关闭/)
@@ -91,6 +110,11 @@ test('DSH rejects unavailable and substituted routes before generation', async (
   assert.equal(calls, 0)
 })
 test('DSH rejects truncated responses, tool calls and cancellation', async () => {
+  for (const kind of ['length', 'max-tokens'])
+    await assert.rejects(
+      generate(service([{ type: 'finish', reason: { kind } }]), route, input, 's', signal),
+      /output_limit/
+    )
   for (const events of [
     [],
     [{ type: 'finish', reason: { kind: 'max-tokens' } }],

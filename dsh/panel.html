@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AgentWeave · DSH 工作台</title>
+  <link rel="stylesheet" href="/panel.css" />
+  <script defer src="/panel.js"></script>
+  <header>
+    <div class="bar">
+      <div class="brand">
+        <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#17564e" />
+          <path
+            d="M6 10H10Q14 10 16 16T22 22H26M6 22H10Q14 22 16 16T22 10H26"
+            fill="none"
+            stroke="#9ff1ca"
+            stroke-width="3"
+          /></svg
+        >AgentWeave <small>DSH 工作台</small>
+      </div>
+      <span id="connection" role="status">正在连接</span>
+    </div>
+  </header>
+  <div class="shell">
+    <nav aria-label="项目历史">
+      <button id="newTask" class="primary">＋ 新建任务</button>
+      <button id="toggleHistory" aria-controls="archive" aria-expanded="false">项目历史</button>
+      <div id="archive">
+        <div class="row">
+          <h2>项目历史</h2>
+          <button class="link" id="reloadHistory">刷新</button>
+        </div>
+        <input type="search" id="search" placeholder="搜索需求或编号" aria-label="搜索历史" />
+        <div id="records"></div>
+      </div>
+    </nav>
+    <main>
+      <section class="intro">
+        <div>
+          <h1 id="title">新建任务</h1>
+          <p id="context">当前 DSH 会话</p>
+        </div>
+        <span id="phase">准备中</span>
+      </section>
+      <div id="notice" role="alert" hidden></div>
+      <article id="result" hidden>
+        <h2 id="resultHeading"></h2>
+        <p id="reviewNote"></p>
+        <div class="buttons">
+          <button id="reviewFix">从审查意见返工</button><button id="useReview">载入审查意见</button
+          ><button id="download">下载试玩网页</button><button id="play" class="primary">直接试玩</button>
+        </div>
+        <div id="screen" hidden></div>
+      </article>
+      <details id="past" hidden>
+        <summary id="pastTitle"></summary>
+        <pre id="pastDetail"></pre>
+      </details>
+      <div class="layout">
+        <div>
+          <article id="composer">
+            <h2 id="promptTitle">你想做什么？</h2>
+            <fieldset id="inputs" disabled>
+              <label id="path">
+                <input id="importSite" type="checkbox" /> 从已有网页开始<input
+                  id="directory"
+                  hidden
+                  placeholder="网页目录，留空使用 DSH 当前目录"
+              /></label>
+              <textarea
+                id="task"
+                maxlength="3000"
+                rows="5"
+                aria-label="开发需求"
+                placeholder="描述你想实现的功能、交互和验收要求…"
+              ></textarea>
+              <div class="row">
+                <small id="hint"></small><button class="primary" id="preview">预览任务 →</button>
+              </div>
+            </fieldset>
+          </article>
+          <article id="review" hidden>
+            <h2 id="heading">核对任务</h2>
+            <pre id="details"></pre>
+            <div class="buttons" id="decisions">
+              <button data-op="recover" class="primary">继续修复候选代码</button>
+              <button data-op="restore" class="primary">载入原需求并调整模型</button>
+              <button data-op="copy">复制写入确认命令</button>
+              <button data-op="cancel">取消任务</button><button data-op="reject">拒绝计划</button>
+              <button data-op="start" class="primary">开始规划</button
+              ><button data-op="approve" class="primary">批准并编程</button>
+            </div>
+          </article>
+          <article id="progress">
+            <div class="row">
+              <h2>执行进度</h2>
+              <small id="run"></small>
+            </div>
+            <ol id="events"></ol>
+            <p id="empty">等待提交任务。预览不会调用生成模型。</p>
+          </article>
+        </div>
+        <aside>
+          <article>
+            <div class="row">
+              <h2>模型分工</h2>
+              <button id="refresh" class="link">刷新目录</button>
+            </div>
+            <p id="routeHint">按阶段选择 DSH 供应商和模型</p>
+            <fieldset id="selectors" disabled></fieldset>
+            <label
+              >网页自动返工上限<select id="rounds">
+                <option value="0">关闭</option>
+                <option value="1">1 轮 · 最多 5 次模型调用</option>
+                <option value="2" selected>2 轮 · 最多 7 次模型调用</option>
+                <option value="3">3 轮 · 最多 9 次模型调用</option>
+              </select></label
+            >
+            <small>自动验收和审查共用返工轮数。通过即停止。</small>
+            <details id="budget">
+              <summary>自定义输出上限（可选）</summary>
+              <fieldset id="caps" disabled></fieldset>
+              <small
+                >留空跟随 DSH，插件不设 Token 上限。填写数字可单独限制，返工填 0
+                可关闭。用量增加可能提高费用。</small
+              >
+            </details>
+            <div class="buttons">
+              <button id="native">使用当前模型</button><button id="save">同步到会话</button>
+            </div>
+          </article>
+          <p class="foot">
+            仅连接本机 DSH 会话。模型调用可能计费，Token 上限不含输入。关闭页面不会取消正在执行的任务。
+          </p>
+        </aside>
+      </div>
+    </main>
+  </div>
+</html>

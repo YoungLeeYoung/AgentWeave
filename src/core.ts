@@ -11,7 +11,7 @@ export type Spec = {
   lab?: boolean
   rule?: string
   requireApproval?: boolean
-  outputLimits?: Partial<Record<Stage, number>>
+  outputLimits?: Partial<Record<Stage, number | 'auto'>>
   editMode?: 'edits' | 'full'
 }
 export type Report = {
@@ -49,6 +49,8 @@ export interface Workspace {
   changedFiles?(): string[]
 }
 export interface TaskDefinition {
+  repairAfterReview?: boolean
+  initialReview?: string
   proposalOnly?: boolean
   proposeChecks?: boolean
   criteria: string[]
@@ -85,13 +87,16 @@ export type Run = {
   receipts?: { stage: string; model: string; provider: string; at: number }[]
 }
 
-export function resolve(spec: Spec, adapter: Pick<Adapter, 'catalog'>) {
+export function resolve(spec: Spec, adapter: Pick<Adapter, 'catalog'>, repairAfterReview = false) {
   if (
     typeof spec?.task !== 'string' ||
     !spec.task.trim() ||
     spec.task.length > 4000 ||
-    ![0, 1].includes(spec.maxRepairs) ||
-    ![undefined, 1, 2, 3, 4].includes(spec.maxCalls) ||
+    !(repairAfterReview ? [0, 1, 2, 3] : [0, 1]).includes(spec.maxRepairs) ||
+    (spec.maxCalls !== undefined &&
+      (!Number.isInteger(spec.maxCalls) ||
+        spec.maxCalls < 1 ||
+        spec.maxCalls > (repairAfterReview ? 9 : 4))) ||
     (spec.quick && spec.requireApproval) ||
     [spec.quick, spec.review, spec.requireApproval].some(
       (x) => x !== undefined && typeof x !== 'boolean'
@@ -125,7 +130,7 @@ export async function runFlow(
   definition: TaskDefinition = { criteria, files: ['score.mjs'] }
 ) {
   const { spec } = run
-  const targets = resolve(spec, agent)
+  const targets = resolve(spec, agent, definition.repairAfterReview)
   const token = run.id
   let event: any
   function start(stage: string, target?: Target) {
@@ -220,9 +225,28 @@ export async function runFlow(
         if (!approved) return 'rejected'
       }
     }
-    let change = checkpoint ? null : await ask('build', { plan })
+    const resumeReview = definition.initialReview !== undefined
+    if (
+      resumeReview &&
+      (!definition.repairAfterReview ||
+        !definition.restoredSteps ||
+        !spec.requireApproval ||
+        !spec.maxRepairs ||
+        checkpoint)
+    )
+      throw Error('policy')
+    let change = checkpoint
+      ? null
+      : resumeReview
+        ? await ask('repair', {
+            criteria,
+            failures: [],
+            reviewFeedback: definition.initialReview,
+            code: workspace.snapshot().code
+          })
+        : await ask('build', { plan })
     let version = checkpoint?.version
-    for (let i = checkpoint?.repairs ?? 0; ; i++) {
+    for (let i = checkpoint?.repairs ?? (resumeReview ? 1 : 0); ; i++) {
       if (!version) {
         version = workspace.write(i ? 'repair' : 'build', change, token)
         const previous = run.events.findLast((e) => e.version)?.version
@@ -249,19 +273,24 @@ export async function runFlow(
         throw Error('report')
       event.report = report
       end(report.passed ? 'passed' : 'failed')
+      let feedback: string | undefined
       if (report.passed) {
         if (!targets.has('review')) return 'passed'
         const v = await ask('review', { plan, snapshot, report })
         if (typeof v?.accepted !== 'boolean') throw Error('verdict')
         if (definition.validatePlan && typeof v.reason === 'string')
           event.reason = v.reason.slice(0, 300)
-        end(v.accepted ? 'completed' : 'blocked')
-        return v.accepted ? 'passed' : 'needs_review'
+        const retry = !v.accepted && definition.repairAfterReview && i < spec.maxRepairs
+        end(v.accepted ? 'completed' : retry ? 'changes_requested' : 'blocked')
+        if (v.accepted) return 'passed'
+        if (!retry) return 'needs_review'
+        feedback = typeof v.reason === 'string' ? v.reason.trim().slice(0, 2000) : ''
       }
       if (i >= spec.maxRepairs) return 'needs_review'
       change = await ask('repair', {
         criteria,
         failures: report.failures,
+        ...(feedback !== undefined ? { reviewFeedback: feedback } : {}),
         ...(report.reasons ? { reasons: report.reasons } : {}),
         code: snapshot.code,
         ...(report.diagnostics ? { diagnostics: report.diagnostics } : {})
@@ -301,6 +330,11 @@ export async function runFlow(
         'verdict',
         'route',
         'transport',
+        'output_limit',
+        'incomplete',
+        'stream',
+        'output',
+        'token_limit',
         'selection',
         'catalog',
         'stop',

@@ -264,13 +264,15 @@ async function work({
   if (
     !Array.isArray(caps) ||
     caps.length !== 4 ||
-    caps.some((v, i) => !Number.isInteger(v) || (!(i === 2 && v === 0) && (v < 256 || v > 16384)))
+    caps.some((v, i) => v !== 'auto' && (!Number.isSafeInteger(v) || (!(i === 2 && v === 0) && v < 256)))
   )
     throw Error('policy')
   // Session limits can tighten an existing project budget but must never widen it.
   const contractBudget = { maxRepairs: p.spec.maxRepairs, maxCalls: p.spec.maxCalls }
   if (caps[2] === 0) p.spec.maxRepairs = 0
-  p.spec.outputLimits = Object.fromEntries(stages.map((s, i) => [s, caps[i]]))
+  p.spec.outputLimits = Object.fromEntries(
+    stages.map((s, i) => [s, caps[i]]).filter(([, cap]) => cap !== 'auto')
+  )
   p.spec.maxCalls = Math.min(p.spec.maxCalls ?? 4, p.spec.maxRepairs ? 4 : 3)
   const catalog = [...new Map(targets.map((t) => [t.binding, t])).values()]
   const adapter = inferenceAdapter(p, catalog, async (target, prompt, schema, signal, stage) => {
@@ -432,6 +434,6 @@ process.on('message', (m) => {
     const p = pending
     pending = undefined
     if (m.type === 'answer') p.accept(m.value)
-    else p.reject(Error('transport'))
+    else p.reject(Error(m.reason ?? 'transport'))
   }
 })

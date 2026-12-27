@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises'
 import { join, isAbsolute, resolve, parse, relative, sep } from 'node:path'
 import { homedir } from 'node:os'
+import { pathToFileURL } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { fork } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -84,15 +85,65 @@ async function catalog(llm) {
   }
   return result
 }
+// Inspect the exact bindings, not menu positions. Never prepare a generation here.
+async function inspectRoutes(llm, targets, caps, includeDisabled = false) {
+  const providers = new Map()
+  let failed = false
+  try {
+    for (const { id } of await llm.listProviders()) providers.set(id, (providers.get(id) ?? 0) + 1)
+  } catch {
+    failed = true
+  }
+  const models = new Map()
+  const lines = []
+  let ready = true
+  for (const [i, t] of targets.entries()) {
+    if (!caps[i] && !includeDisabled) continue
+    const label = stages[sequence[i]] + ' · ' + clean(t.provider) + ' / ' + clean(t.model)
+    let reason
+    if (failed) reason = '目录读取失败'
+    else if (!providers.has(t.provider)) reason = '供应商缺失'
+    else if (providers.get(t.provider) !== 1) reason = '供应商重复'
+    else {
+      if (!models.has(t.provider)) {
+        try {
+          models.set(
+            t.provider,
+            (await llm.listModels(t.provider)).map((m) => m.id)
+          )
+        } catch {
+          models.set(t.provider, null)
+        }
+      }
+      const ids = models.get(t.provider)
+      if (!ids) reason = '模型目录读取失败'
+      else if (!ids.includes(t.model)) reason = '模型缺失'
+      else if (ids.indexOf(t.model) !== ids.lastIndexOf(t.model)) reason = '模型重复'
+    }
+    if (reason) ready = false
+    lines.push(
+      label +
+        ' · ' +
+        (reason ?? '目录匹配') +
+        (caps[i] === 'auto' ? ' · 输出跟随 DSH' : caps[i] ? ' · 输出上限 ' + caps[i] : ' · 会话中已关闭')
+    )
+  }
+  return { ready, lines }
+}
 export async function generate(llm, target, msg, sessionId, abort) {
   const signal = AbortSignal.any([abort, AbortSignal.timeout(180000)])
   const { provider, model } = target
   const matches = (await llm.listModels(provider)).filter((m) => m.id === model)
   if (matches.length !== 1) throw Error('catalog')
+  const automatic = msg.maxTokens === 'auto'
   const maxTokens = msg.maxTokens ?? 4096
-  if (!Number.isInteger(maxTokens) || maxTokens < 256 || maxTokens > 16384) throw Error('token_limit')
-  const call = await llm.prepareCall({ provider, model, maxTokens }, signal)
-  if (call.config.maxTokens != null && call.config.maxTokens > maxTokens) throw Error('token_limit')
+  if (!automatic && (!Number.isSafeInteger(maxTokens) || maxTokens < 256)) throw Error('token_limit')
+  const call = await llm.prepareCall(
+    automatic ? { provider, model } : { provider, model, maxTokens },
+    signal
+  )
+  if (!automatic && call.config.maxTokens != null && call.config.maxTokens > maxTokens)
+    throw Error('token_limit')
   if (call.config.provider !== provider || call.config.model !== model) throw Error('route')
   const constraint = Object.keys(msg.schema).length
     ? 'Return ONLY valid JSON matching this schema, no Markdown: ' + JSON.stringify(msg.schema)
@@ -121,6 +172,7 @@ export async function generate(llm, target, msg, sessionId, abort) {
     if ((c.type === 'block-end' && c.block.type === 'tool-call') || total > 500000) throw Error('output')
     if (c.type === 'usage') usage = c.usage
     if (c.type === 'finish') {
+      if (['length', 'max-tokens'].includes(c.reason.kind)) throw Error('output_limit')
       if (c.reason.kind !== 'stop') throw Error('stop')
       stop = true
     }
@@ -234,6 +286,7 @@ export function desktop(llm, config) {
     drafts = new Map()
   const folders = new Map()
   const sites = new Map()
+  const panels = new Map()
   const webRoots = new Map()
   const builtin = ['checkout', 'inventory', 'budget', 'invoice', 'cross-platform']
   const names = (targets) =>
@@ -242,6 +295,7 @@ export function desktop(llm, config) {
       .join('\n')
   const choose = (menu, indices) => sequence.map((_, i) => menu?.[Number(indices[i] ?? indices[0]) - 1])
   const limits = new Map()
+  const webRounds = new Map()
   const editModes = new Map()
   const jobs = new Map(),
     menus = new Map()
@@ -274,7 +328,282 @@ export function desktop(llm, config) {
     if (j.child.connected) j.child.send({ type: 'cancel' }, () => {})
     j.cancelled = true
   }
-  async function dispatch(session, input, agent) {
+  function panelPhase(j) {
+    if (!j) return 'idle'
+    if (j.done || j.closed) return 'finished'
+    if (j.cancelled) return 'stopping'
+    if (j.digest || j.writing) return 'delivery'
+    if (j.waiting) return 'approval'
+    if (j.preview && !j.started) return 'preview'
+    return 'running'
+  }
+  function revision(j) {
+    return createHash('sha256')
+      .update(JSON.stringify([j?.code, j?.id, panelPhase(j), j?.checks, j?.steps]))
+      .digest('hex')
+  }
+  async function panelAction(session, agent, data, live = () => panels.get(session)?.agent === agent) {
+    const j = jobs.get(session)
+    const phase = panelPhase(j)
+    const current = sites.get(session) ?? folders.get(session)?.current
+    if (data.op === 'state') {
+      const stamp = revision(j)
+      const history = []
+      let playable
+      let interrupted = false,
+        restorable = false,
+        candidate = false
+      if (j?.id && uuid.test(j.id)) {
+        try {
+          const report = JSON.parse(await local(join(root, j.id, 'report.json'), 1000000))
+          if (report.id === j.id) {
+            interrupted = interruptedWeb(report)
+            playable = webResult(report)
+            restorable = phase === 'finished' && j.closed && canRestore(report)
+            candidate = phase === 'finished' && j.closed && historyMode(report) === 'candidate'
+            for (const e of report.events)
+              history.push({
+                label: e.stage === 'check' ? '验收' : (stages[e.stage] ?? '阶段'),
+                state:
+                  interrupted && e === report.events.at(-1) ? '调用中断' : (states[e.state] ?? e.state),
+                model: e.target ? clean(e.target.provider) + ' / ' + clean(e.target.model) : '',
+                ms: e.ms,
+                result: e.report ? score(e.report) : '',
+                tokens:
+                  e.usage?.input != null && e.usage?.output != null
+                    ? e.usage.input + ' 入 / ' + e.usage.output + ' 出'
+                    : ''
+              })
+          }
+        } catch {
+          /* A report may be in the middle of an atomic stage transition. */
+        }
+      }
+      let detail = !j
+        ? ''
+        : phase === 'preview'
+          ? j.previewText
+          : phase === 'delivery'
+            ? j.writing
+              ? '写入中，请勿重复操作。'
+              : j.prompt
+            : await dispatch(session, 'status')
+      if (phase === 'preview')
+        detail = detail?.replace(/\n5 分钟内发送 [^\n]+$/, '\n请在 5 分钟内确认开始。')
+      if (phase === 'approval')
+        detail = detail.replace(/\n15 分钟内发送 [^\n]+$/, '\n请在 15 分钟内核对计划并决定是否批准。')
+      if (stamp !== revision(j) || jobs.get(session) !== j) return { refresh: true }
+      return {
+        phase,
+        stamp,
+        id: j?.id?.slice(0, 8),
+        restorable,
+        playable,
+        candidate,
+        reviewFix: !!j?.reviewFix,
+        confirmCommand: phase === 'delivery' && !j.writing ? '/weave confirm ' + j.code : undefined,
+        status: interrupted ? '调用中断' : j?.done ? (states[j.done] ?? '已结束') : j?.stage,
+        history,
+        detail,
+        current,
+        directory: folders.get(session)?.root,
+        webDirectory: webRoots.get(session),
+        site: sites.has(session),
+        routes: j?.routes?.map((t) => t.binding),
+        caps: j?.routeCaps
+      }
+    }
+    if (data.op === 'models') {
+      const menu = await catalog(llm)
+      let choice
+      try {
+        choice = agent.model?.current?.()
+      } catch {}
+      return {
+        menu: menu.map((t) => ({
+          binding: t.binding,
+          provider: clean(t.provider),
+          model: clean(t.model)
+        })),
+        selected: selections.get(session)?.map((t) => t.binding),
+        rounds: webRounds.get(session) ?? 2,
+        native: menu.find((t) => t.provider === choice?.provider && t.model === choice?.model)?.binding,
+        caps: limits.get(session) ?? sequence.map(() => 'auto')
+      }
+    }
+    if (data.op === 'history') return { items: await panelHistory(root) }
+    if (data.stamp !== revision(j)) return { error: '任务或验收条件有变化，请重新核对后操作。' }
+    if (['resume', 'restore', 'download'].includes(data.op) && ['idle', 'finished'].includes(phase)) {
+      if (j && !j.closed) return { error: '请等待原任务退出。' }
+      const key = data.id
+      if (typeof key !== 'string' || !/^[a-f0-9]{8}$/.test(key)) return { error: '请输入八位运行编号。' }
+      const ids = (await readdir(root, { withFileTypes: true })).filter(
+        (d) => d.isDirectory() && uuid.test(d.name) && d.name.startsWith(key)
+      )
+      if (ids.length !== 1) return { error: '没有找到唯一的运行记录。' }
+      const r = JSON.parse(await local(join(root, ids[0].name, 'report.json'), 1000000))
+      if (r.id !== ids[0].name || jobs.get(session) !== j || !live())
+        return { error: '会话或记录已变化，请刷新历史。' }
+      if (data.op === 'download') {
+        const playable = webResult(r)
+        if (!playable || current !== key || !sites.has(session) || playable.version !== data.version)
+          return { error: '当前网页未通过浏览器验收，或版本已变化。' }
+        const { renderSite } = await import(pathToFileURL(join(root, '../src/browser-check.mjs')).href)
+        const source = JSON.parse(await local(join(root, r.id, 'source.json'), 1000000))
+        const html = renderSite(source)
+        if (createHash('sha256').update(html).digest('hex') !== playable.version)
+          return { error: '候选代码与验收版本不符，已停止下载。' }
+        return { html }
+      }
+      if (data.op === 'resume') {
+        const mode = historyMode(r)
+        const detail = await details(root, r)
+        if (mode === 'view') return { mode, detail }
+        const retry = mode === 'retry' || mode === 'resumeReview'
+        const base = retry ? r.parent.slice(0, 8) : key
+        let playable = webResult(r)
+        if (mode === 'resumeReview') {
+          const parentDir = join(root, r.parent)
+          if (!(await lstat(parentDir)).isDirectory()) return { error: '原候选目录不可用。' }
+          const parent = JSON.parse(await local(join(parentDir, 'report.json'), 1000000))
+          playable = webResult(parent)
+          if (parent.id !== r.parent || !playable?.candidate || !playable.reason)
+            return { error: '未找到原审查候选。' }
+        }
+        if (jobs.get(session) !== j || revision(j) !== data.stamp) return { error: '当前任务已变化。' }
+        if (mode === 'follow' || retry) {
+          const web = r.project === 'web-app'
+          const text = await dispatch(session, (web ? '打开作品 ' : 'reopen ') + base)
+          if (
+            web
+              ? !text.startsWith('已打开作品 ') || sites.get(session) !== base
+              : sites.has(session) || folders.get(session)?.current !== key
+          )
+            return { error: text }
+        }
+        return {
+          mode: retry ? 'follow' : mode,
+          playable,
+          resumeReview: mode === 'resumeReview',
+          base,
+          detail,
+          task:
+            mode === 'candidate'
+              ? '保留已有功能，修复上次未通过的交互。确保验收序列中每个按钮在点击时可见且可操作。'
+              : mode === 'web'
+                ? r.spec.task
+                : retry
+                  ? webChange(r)
+                  : '',
+          routes: sequence.map((stage) => r.spec?.routes?.[stage]?.binding)
+        }
+      }
+      if (!canRestore(r)) return { error: '只能载入已结束的规划受阻或编程中断的新建网页。' }
+      return { task: r.spec.task, routes: sequence.map((stage) => r.spec.routes[stage]?.binding) }
+    }
+    if (['start', 'approve', 'reject', 'cancel'].includes(data.op)) {
+      if (
+        !j ||
+        !{
+          start: ['preview'],
+          approve: ['approval'],
+          reject: ['approval'],
+          cancel: ['preview', 'approval', 'running']
+        }[data.op].includes(phase)
+      )
+        return { error: '当前阶段不支持该操作。' }
+      const text = await dispatch(session, data.op + ' ' + (j.id?.slice(0, 8) ?? j.code))
+      return { message: text }
+    }
+    if (!['idle', 'finished'].includes(phase)) return { error: '请先处理当前任务。' }
+    if (!['preview', 'select', 'reviewFix'].includes(data.op)) return { error: '不支持的操作。' }
+    if (!Array.isArray(data.routes) || data.routes.length !== 4)
+      return { error: '请选择四个阶段的模型。' }
+    const menu = await catalog(llm)
+    const targets = data.routes.map((b) => menu.find((t) => t.binding === b))
+    if (targets.some((t) => !t)) return { error: '模型缺失，请刷新目录后重新选择。' }
+    const caps = data.caps ?? limits.get(session) ?? sequence.map(() => 'auto')
+    if (
+      !Array.isArray(caps) ||
+      caps.length !== 4 ||
+      caps.some(
+        (v, i) => v !== 'auto' && (!Number.isSafeInteger(v) || (v < 256 && !(i === 2 && v === 0)))
+      )
+    )
+      return { error: '留空跟随 DSH，或填写至少 256 的整数，返工可设为 0。' }
+    const rounds = data.rounds ?? webRounds.get(session) ?? 2
+    if (![0, 1, 2, 3].includes(rounds)) return { error: '自动返工轮数应为 0 至 3。' }
+    const result = await inspectRoutes(llm, targets, caps)
+    if (!result.ready) return { error: result.lines.join('\n') }
+    if (!live() || jobs.get(session) !== j) return { error: '会话已变化，请重新打开。' }
+    selections.set(session, targets)
+    limits.set(session, caps)
+    webRounds.set(session, rounds)
+    if (data.op === 'select') return { message: '已同步到当前 DSH 会话。未请求模型。' }
+    if (data.op === 'reviewFix') {
+      if (!rounds || !caps[2]) return { error: '请先启用网页自动返工并设置返工输出上限。' }
+      if (
+        !current ||
+        sites.get(session) !== current ||
+        data.base !== current ||
+        typeof data.version !== 'string' ||
+        !/^[a-f0-9]{64}$/.test(data.version)
+      )
+        return { error: '网页版本已变化，请重新选择。' }
+      return {
+        message: await dispatch(
+          session,
+          'web-edit ' + current + ' 复用原验收并返工',
+          undefined,
+          data.version
+        )
+      }
+    }
+    const task = data.task?.trim()
+    if (!task || task.length > 3000) return { error: '请输入 1 到 3000 字的任务。' }
+    if (data.mode === 'web') return { message: await dispatch(session, 'web ' + task) }
+    if (data.mode === 'project' && data.entry) {
+      const folder = folders.get(session)
+      const entry = data.entry
+      if (
+        !j?.clarified ||
+        !folder ||
+        j.sourceFolder !== folder ||
+        folder.root !== data.cwd ||
+        typeof entry !== 'string' ||
+        !moduleName(entry.replace(/^\+/, '')) ||
+        !scopeFor(folder, [entry, 'auto'])
+      )
+        return { error: '请选择当前工程文件，或填写新的 JS/TS 相对路径。' }
+      return { message: await dispatch(session, 'do ' + entry + ' auto -- ' + task) }
+    }
+    if (data.mode === 'candidate' && typeof data.base === 'string' && /^[a-f0-9]{8}$/.test(data.base))
+      return { message: await dispatch(session, 'web-edit ' + data.base + ' ' + task) }
+    if (
+      data.mode === 'follow' &&
+      current &&
+      data.base === current &&
+      (sites.get(session) ?? folders.get(session)?.current) === current
+    )
+      return {
+        message: await dispatch(
+          session,
+          (sites.has(session) ? 'web-edit ' : 'feedback ') + current + ' ' + task
+        )
+      }
+    if (data.mode === 'project' || data.mode === 'site') {
+      const site = data.mode === 'site'
+      const path = data.directory?.trim()
+      if (!path)
+        return { message: await dispatch(session, (site ? '当前网页 ' : '当前工程 ') + task, agent) }
+      if (!isAbsolute(path) || /[\r\n]/.test(path)) return { error: '请输入本机绝对目录。' }
+      const opened = await dispatch(session, (site ? '打开网页 ' : 'open ') + path)
+      if (!opened.startsWith(site ? '已选择网页目录' : '本机目录')) return { error: opened }
+      return { message: await dispatch(session, (site ? 'web-import ' : 'ask ') + task) }
+    }
+    return { error: '请重新选择任务类型或续改版本。' }
+  }
+  async function dispatch(session, input, agent, reviewFix) {
     input = (input ?? '').trim()
     const active = jobs.get(session)
     const folder = folders.get(session)
@@ -284,9 +613,12 @@ export function desktop(llm, config) {
       return [
         'AgentWeave · ' +
           (sites.has(session) ? '网页作品' : (webRoots.get(session) ?? folder?.root ?? '尚未选择工程')),
+        prefix() + ' 面板  在浏览器选择模型、审阅计划和跟踪进度',
         selections.has(session)
           ? names(selections.get(session))
           : '用 /weave 当前模型 沿用 DSH，或 /weave models 查看编号，再用 /weave use 1 2 3 1',
+        prefix() + ' 路由  检查分工 · ' + prefix() + ' 模板  查看已保存分工',
+        prefix() + ' 对比 旧编号 新编号  比较两次运行的模型和用量',
         !current && !folder && !webRoots.has(session)
           ? '一句话预览 /weave 用当前模型 新建网页 描述需求 或 /weave 用当前模型 当前工程 描述需求'
           : '',
@@ -310,6 +642,99 @@ export function desktop(llm, config) {
         .join('\n')
     }
     if (session) {
+      if (input === '面板' || input === 'panel' || input === '关闭面板') {
+        panels.get(session)?.close()
+        panels.delete(session)
+        if (input === '关闭面板') return '面板已关闭，任务仍可在 DSH 中操作。'
+        try {
+          await dispatch.openPanel(session, agent, config.openPanel)
+          return (
+            '已打开当前会话的本机面板。可在浏览器选择模型并审批，或继续使用 ' +
+            prefix() +
+            ' 进度。用 ' +
+            prefix() +
+            ' 关闭面板 断开连接。'
+          )
+        } catch {
+          return '面板启动失败，请检查本机 Edge 和插件目录。可继续使用 ' + prefix() + ' 模型。'
+        }
+      }
+      if (/^对比(?:\s|$)/.test(input)) {
+        const pair = input.slice(2).trim().toLowerCase().split(/\s+/)
+        if (pair.length === 1 && current) pair.push(current)
+        if (pair.length !== 2 || pair.some((s) => !/^[a-f0-9]{8}$/.test(s)) || pair[0] === pair[1])
+          return '请用 ' + prefix() + ' 对比 旧编号 新编号，填写两个不同的八位运行编号。'
+        return query(root, 'compare ' + pair.join(' '))
+      }
+      if (input === '路由' || input === '检查路由') {
+        const frozen = active?.routes && !active.done && !active.closed
+        const targets = frozen ? active.routes : selections.get(session)
+        if (!targets)
+          return (
+            '尚未设置分工。先用 ' + prefix() + ' 模型 查看编号，再用 ' + prefix() + ' 选模型 1 2 3 1。'
+          )
+        const caps = frozen ? active.routeCaps : (limits.get(session) ?? [4096, 4096, 4096, 4096])
+        const result = await inspectRoutes(llm, targets, caps)
+        return [
+          'DSH API · ' + (frozen ? '当前任务已锁定的分工' : '下次任务的分工'),
+          ...result.lines,
+          !caps[2] ? '返工 · 本次不启用' : '',
+          caps.includes('auto')
+            ? '自动阶段跟随 DSH，不额外设置输出上限。'
+            : '最多 ' +
+              caps.filter(Boolean).length +
+              ' 个阶段 · 合计输出上限 ' +
+              caps.reduce((a, b) => a + b, 0) +
+              ' Token',
+          result.ready
+            ? '目录匹配。未发送推理请求，未验证上游可用性。'
+            : '存在不可用阶段。请检查 DSH 设置或重新分配模型。',
+          frozen
+            ? '更改分工仅影响下次预览。'
+            : prefix() + ' 分工 编程=2 审查=3 · ' + prefix() + ' 保存模板 日常'
+        ]
+          .filter(Boolean)
+          .join('\n')
+      }
+      if (input === '模板') return dispatch(session, 'preset')
+      const preset = input.match(/^(保存模板|使用模板|加载模板|删除模板|查看模板)\s+(\S+)$/)
+      if (preset)
+        return dispatch(
+          session,
+          'preset ' +
+            {
+              保存模板: 'save',
+              使用模板: 'load',
+              加载模板: 'load',
+              删除模板: 'remove',
+              查看模板: 'show'
+            }[preset[1]] +
+            ' ' +
+            preset[2]
+        )
+      if (/^模型\s+/.test(input)) return dispatch(session, 'models ' + input.slice(2).trim())
+      if (/^分工(?:\s|$)/.test(input)) {
+        const menu = menus.get(session)
+        if (!menu?.length) return '请先用 ' + prefix() + ' 模型 查看编号。'
+        const next = selections.get(session)?.slice() ?? Array(4).fill(null)
+        const used = new Set()
+        for (const field of input
+          .slice(2)
+          .trim()
+          .split(/[\s，,]+/)) {
+          const pair = field.match(/^(规划|编程|返工|审查)[=：:](\d+)$/)
+          const i = pair ? sequence.findIndex((s) => stages[s] === pair[1]) : -1
+          if (i < 0 || used.has(i) || !menu[Number(pair[2]) - 1])
+            return (
+              '分工未改变。请检查编号和重复阶段。示例 ' + prefix() + ' 分工 规划=1 编程=2 返工=2 审查=3'
+            )
+          used.add(i)
+          next[i] = menu[Number(pair[2]) - 1]
+        }
+        if (next.some((t) => !t)) return '首次设置请指定全部四个阶段，或先用 ' + prefix() + ' 选模型 1。'
+        selections.set(session, next)
+        return '下次预览生效\n' + names(next) + '\n' + prefix() + ' 路由 检查各阶段'
+      }
       if (/^重试(?:\s|$)/.test(input)) return dispatch(session, 'web-retry ' + input.slice(2).trim())
       const quick = input.match(/^(?:(用当前模型)\s+)?(新建网页|当前工程|当前网页)\s+([\s\S]+)$/)
       if (quick) {
@@ -662,13 +1087,19 @@ export function desktop(llm, config) {
       return query(root, input)
     if (!session) return '请在 DSH 会话中执行。'
     if (cmd === 'models') {
-      const menu = await catalog(llm)
+      const filter = args.join(' ').toLowerCase()
+      const menu = filter && menus.has(session) ? menus.get(session) : await catalog(llm)
       menus.set(session, menu)
+      const rows = menu
+        .map((t, i) => ({ t, i }))
+        .filter(({ t }) => (t.provider + ' / ' + t.model).toLowerCase().includes(filter))
+      if (menu.length && !rows.length) return '无匹配模型。用 ' + prefix() + ' 模型 刷新完整目录。'
       return menu.length
         ? [
             'DSH 模型 · 仅当前会话编号',
-            ...menu.map((t, i) => i + 1 + '  ' + clean(t.provider) + ' / ' + clean(t.model)),
-            '预览 /weave run checkout 1 或指定四个编号（规划、编程、返工、审查）'
+            ...rows.map(({ t, i }) => i + 1 + '  ' + clean(t.provider) + ' / ' + clean(t.model)),
+            prefix() + ' 选模型 1 2 3 1（规划、编程、返工、审查）或只填一个编号',
+            prefix() + ' 模型 关键词  筛选并保留编号 · ' + prefix() + ' 路由  检查分工'
           ].join('\n')
         : '没有可用模型，请在 DSH 设置中核对供应商。'
     }
@@ -684,7 +1115,9 @@ export function desktop(llm, config) {
       )
     }
     const showCaps = (values) =>
-      sequence.map((s, i) => stages[s] + ' ' + (values[i] || '关闭')).join(' · ')
+      sequence
+        .map((s, i) => stages[s] + ' ' + (values[i] === 'auto' ? '跟随 DSH' : values[i] || '关闭'))
+        .join(' · ')
     if (cmd === 'limits') {
       const tip =
         '按规划、编程、返工、审查填写 256–16384，返工可填 0 禁用。示例 /weave limits 1024 4096 0 1024。恢复 /weave limits reset'
@@ -724,7 +1157,9 @@ export function desktop(llm, config) {
         '示例 /weave preset save 日常、/weave preset load 日常、/weave preset remove 日常。名称限中文、小写字母、数字、短横线和下划线。'
       if (
         args.length &&
-        (!presetName.test(key ?? '') || args.length !== 2 || !['load', 'save', 'remove'].includes(op))
+        (!presetName.test(key ?? '') ||
+          args.length !== 2 ||
+          !['load', 'save', 'remove', 'show'].includes(op))
       )
         return hint
       try {
@@ -733,7 +1168,11 @@ export function desktop(llm, config) {
           const files = (await readdir(dir)).filter(
             (f) => f.startsWith('routes-') && f.endsWith('.json') && presetName.test(f.slice(7, -5))
           )
-          return ['本机模型模板', ...files.sort().map((f) => f.slice(7, -5)), hint].join('\n')
+          return [
+            '本机模型模板',
+            ...files.sort().map((f) => prefix() + ' 查看模板 ' + f.slice(7, -5)),
+            prefix() + ' 保存模板 名称 · ' + prefix() + ' 删除模板 名称'
+          ].join('\n')
         }
         const file = join(dir, 'routes-' + key + '.json')
         if (op === 'save') {
@@ -751,6 +1190,24 @@ export function desktop(llm, config) {
         }
         const bindings = JSON.parse((await local(file, 16384)).toString('utf8'))
         if (!Array.isArray(bindings) || bindings.length !== 4) throw Error()
+        if (op === 'show') {
+          const targets = bindings.map((pair) => {
+            if (
+              !Array.isArray(pair) ||
+              pair.length !== 2 ||
+              pair.some((id) => typeof id !== 'string' || !id)
+            )
+              throw Error()
+            return { provider: pair[0], model: pair[1] }
+          })
+          const result = await inspectRoutes(llm, targets, caps, true)
+          return [
+            '模板 ' + key + ' · 仅预览，当前分工不变',
+            ...result.lines,
+            '仅保存模型，输出上限来自当前会话。',
+            result.ready ? prefix() + ' 使用模板 ' + key : '模板存在不可用阶段，请先核对模型目录。'
+          ].join('\n')
+        }
         const live = await catalog(llm)
         const picked = bindings.map((pair) => live.find((t) => t.binding === JSON.stringify(pair)))
         if (picked.some((t) => !t)) {
@@ -915,7 +1372,7 @@ export function desktop(llm, config) {
           if (ids.length !== 1) return '没有找到唯一的运行记录。'
           const previous = JSON.parse(await local(join(root, ids[0].name, 'report.json'), 1000000))
           if (previous.id !== ids[0].name || !retryableWebPlan(previous))
-            return '仅支持重试在规划阶段被阻止的新建网页任务。'
+            return '仅支持重试规划或源码格式被阻止的新建网页任务。'
           const menu = await catalog(llm)
           retryTargets = sequence.map((stage) => {
             const old = previous.spec.routes[stage]
@@ -957,7 +1414,7 @@ export function desktop(llm, config) {
       if (cmd === 'web-edit') {
         const match = input.match(/^web-edit\s+([a-f0-9]{8})\s+([\s\S]+)$/)
         if (!match) return '示例 /weave web-edit 运行编号前八位 修改意见'
-        workspace = { web: true, parent: match[1], task: match[2] }
+        workspace = { web: true, parent: match[1], task: match[2], reviewFix }
       }
       if (cmd === 'ask' || cmd === 'choose') {
         const folder = folders.get(session)
@@ -1072,9 +1529,15 @@ export function desktop(llm, config) {
           USERPROFILE: homedir()
         }
       })
-      const job = { code, child, abort: new AbortController(), count: 0, stage: '预检' }
+      const repairRounds = caps[2] ? (webRounds.get(session) ?? 2) : 0
+      const webCalls = (reviewFix ? 0 : 3) + 2 * repairRounds
+      const job = { code, child, abort: new AbortController(), count: 0, stage: '预检', repairs: 0 }
       jobs.set(session, job)
-      return new Promise((resolve) => {
+      return new Promise((finish) => {
+        const resolve = (text) => {
+          if (job.preview && !job.started && !job.previewText) job.previewText = text
+          finish(text)
+        }
         const timer = setTimeout(() => stop(job), 300000)
         timer.unref()
         job.timer = timer
@@ -1167,6 +1630,8 @@ export function desktop(llm, config) {
             job.done = 'clarify'
             job.clarified = true
             const folder = folders.get(session)
+            job.sourceFolder = folder
+            job.suggestions = m.options
             job.receipt = [
               m.reason + ' · 未调用模型',
               ...m.options.map((f) => (folder.files.indexOf(f) + 1 || '-') + '  ' + f),
@@ -1224,6 +1689,8 @@ export function desktop(llm, config) {
           }
           if (m.type === 'delivery') {
             timer.refresh()
+            job.deliveryRoot = m.directory
+            job.deliveryRun = m.id
             job.digest = m.digest
             job.stage = '等待写入确认'
             job.prompt = [
@@ -1299,8 +1766,23 @@ export function desktop(llm, config) {
           if (m.type === 'preview') {
             job.preview = true
             job.web = !!m.web
+            job.reviewFix = !!reviewFix
+            if (job.web && (m.repairRounds !== repairRounds || m.maxCalls !== webCalls)) {
+              stop(job)
+              resolve('网页返工预算不匹配，请刷新插件。')
+              return
+            }
             job.directory = m.directory
             job.redo = cmd === 'redo' || cmd === 'fix'
+            job.routes = targets
+            job.routeCaps = caps.map((cap, i) =>
+              (reviewFix && i < 2) ||
+              (cmd === 'review' && i !== 3) ||
+              (job.redo && i === 0) ||
+              (i === 2 && !m.canRepair)
+                ? 0
+                : cap
+            )
             if (cmd === 'review') {
               job.reviewOnly = true
               resolve(
@@ -1315,7 +1797,7 @@ export function desktop(llm, config) {
                     clean(targets[3].model),
                   [...m.read, ...m.write].join('、'),
                   '最多 1 次模型请求，输出 Token 请求上限 ' +
-                    caps[3] +
+                    (caps[3] === 'auto' ? '跟随 DSH' : caps[3]) +
                     '，可能计费。核对原请求状态后再确认。',
                   startHint(code)
                 ].join('\n')
@@ -1372,19 +1854,26 @@ export function desktop(llm, config) {
                   : []),
                 m.task,
                 ...(m.cases ?? []),
+                ...(job.web
+                  ? [
+                      '验收或审查不通过时自动返工，合计最多 ' +
+                        repairRounds +
+                        ' 轮。每次修改后重新验收，通过后重新审查。'
+                    ]
+                  : []),
                 '会向以下模型发送任务、验收条件及相关源文件和候选代码：' +
                   [...m.read, ...m.write].join('、'),
                 ...targets.flatMap((t, i) =>
-                  (job.redo && i === 0) || !caps[i] || (i === 2 && !m.canRepair)
+                  (reviewFix && i < 2) || (job.redo && i === 0) || !caps[i] || (i === 2 && !m.canRepair)
                     ? []
                     : [stages[sequence[i]] + ' · ' + clean(t.provider) + ' / ' + clean(t.model)]
                 ),
                 '输出 Token 请求上限 · ' +
-                  showCaps(caps.map((v, i) => (i === 2 && !m.canRepair ? 0 : v))) +
+                  showCaps(job.routeCaps) +
                   '。最多 ' +
                   m.maxCalls +
                   ' 个模型阶段，可能计费。' +
-                  (job.redo ? '批准前不请求模型。' : '批准前仅规划。'),
+                  (job.redo || reviewFix ? '批准前不请求模型。' : '批准前仅规划。'),
                 startHint(code)
               ].join('\n')
             )
@@ -1422,8 +1911,18 @@ export function desktop(llm, config) {
                 !job.started ||
                 i < 0 ||
                 !caps[i] ||
-                job.count >= 4 ||
-                job.seen?.has(i) ||
+                job.count >= (job.web ? webCalls : 4) ||
+                (reviewFix && i < 2) ||
+                (job.web
+                  ? i === 0
+                    ? job.count !== 0
+                    : i === 1
+                      ? job.lastStage !== 0
+                      : i === 2
+                        ? job.repairs >= repairRounds ||
+                          (!(reviewFix && job.count === 0) && ![1, 2, 3].includes(job.lastStage))
+                        : ![1, 2].includes(job.lastStage)
+                  : job.seen?.has(i)) ||
                 (job.reviewOnly
                   ? i !== 3
                   : job.redo
@@ -1433,6 +1932,8 @@ export function desktop(llm, config) {
                 throw Error()
               job.seen ??= new Set()
               job.seen.add(i)
+              job.lastStage = i
+              if (i === 2) job.repairs++
               job.stage = stages[m.stage]
               job.count++
               const value = await generate(
@@ -1443,10 +1944,30 @@ export function desktop(llm, config) {
                 job.abort.signal
               )
               if (child.connected) child.send({ type: 'answer', value }, () => {})
-            } catch {
+            } catch (error) {
               if (!job.cancelled)
-                job.failure = 'DSH 调用未完成，请核对模型目录、API 配置和额度。没有切换到默认模型。'
-              if (child.connected) child.send({ type: 'failed' }, () => {})
+                job.failure =
+                  error?.name === 'TimeoutError'
+                    ? '模型请求超时（插件单次限时 180 秒）。'
+                    : error?.message === 'output_limit'
+                      ? '模型报告输出达到长度限制，请缩小任务或调整输出上限。'
+                      : 'DSH 调用未完成，请核对模型目录、API 配置和额度。没有切换到默认模型。'
+              const reason =
+                error?.name === 'TimeoutError'
+                  ? 'timeout'
+                  : [
+                        'output_limit',
+                        'incomplete',
+                        'stop',
+                        'route',
+                        'catalog',
+                        'token_limit',
+                        'output',
+                        'stream'
+                      ].includes(error?.message)
+                    ? error.message
+                    : 'transport'
+              if (child.connected) child.send({ type: 'failed', reason }, () => {})
             }
           }
         })
@@ -1458,6 +1979,7 @@ export function desktop(llm, config) {
             targets,
             caps,
             editMode: editModes.get(session) ?? 'full',
+            repairRounds,
             workspace,
             feedback,
             recover: cmd === 'recover',
@@ -1592,6 +2114,34 @@ export function desktop(llm, config) {
     if (j.closed || j.done || j.cancelled || args.length !== 1 || args[0] !== id)
       return '任务已结束或编号不匹配，请 /weave status'
     if (j.writing) return '写入中，请勿重复操作。'
+    if (j.routes && ((cmd === 'start' && j.preview && !j.started) || (cmd === 'approve' && j.waiting))) {
+      if (j.checking) return '正在核对模型目录，请勿重复提交。'
+      j.checking = true
+      let result
+      try {
+        result = await inspectRoutes(
+          llm,
+          j.routes,
+          j.routeCaps.map((v, i) => (cmd === 'approve' && i === 0 ? 0 : v))
+        )
+      } finally {
+        j.checking = false
+      }
+      if (
+        j.cancelled ||
+        j.done ||
+        j.closed ||
+        jobs.get(session) !== j ||
+        (cmd === 'approve' && !j.waiting)
+      )
+        return '任务状态已变化，已停止提交。'
+      if (!result.ready)
+        return [
+          '路由检查未通过，本次没有发送模型请求。',
+          ...result.lines,
+          '恢复目录后可重试。要更换模型，请先 ' + prefix() + ' 取消，再重新分工并预览。'
+        ].join('\n')
+    }
     if (cmd === 'confirm' && j.digest) {
       clearTimeout(j.timer)
       j.writing = true
@@ -1621,7 +2171,140 @@ export function desktop(llm, config) {
     }
     return '当前阶段不支持此操作，请 /weave status'
   }
+  dispatch.composer = async (id, agent, data, live) => {
+    if (
+      ![
+        'state',
+        'models',
+        'preview',
+        'start',
+        'approve',
+        'reject',
+        'cancel',
+        'follow',
+        'diff',
+        'apply',
+        'confirm',
+        'download'
+      ].includes(data?.op)
+    )
+      return { error: '不支持的操作。' }
+    const cwd = () => config.currentDirectory?.(agent.session)
+    const prior = jobs.get(id)
+    const folder = folders.get(id)
+    const current = sites.get(id) ?? folder?.current
+    const matching = (job) =>
+      !!current &&
+      job?.id?.slice(0, 8) === current &&
+      panelPhase(job) === 'finished' &&
+      !!cwd() &&
+      (job.web
+        ? sites.get(id) === current
+        : !sites.has(id) && folder?.root === cwd() && (job.directory ?? job.deliveryRoot) === cwd())
+    const delivery = (job) =>
+      panelPhase(job) === 'delivery' &&
+      !job.writing &&
+      !!cwd() &&
+      job.deliveryRoot === cwd() &&
+      folder?.root === cwd() &&
+      !sites.has(id) &&
+      !!current &&
+      job.deliveryRun?.slice(0, 8) === current
+    if (['follow', 'diff', 'apply', 'confirm', 'download'].includes(data.op)) {
+      if (
+        !live() ||
+        !prior ||
+        data.stamp !== revision(prior) ||
+        data.cwd !== cwd() ||
+        data.base !== current
+      )
+        return { error: '任务或目录已变化，请刷新后核对。' }
+      if (data.op === 'confirm') {
+        if (!delivery(prior) || data.digest !== prior.digest)
+          return { error: '请重新核对写入范围和版本。' }
+        return { message: await dispatch(id, 'confirm ' + prior.code) }
+      }
+      if (!matching(prior)) return { error: '当前工作区没有匹配的版本。' }
+      if (data.op === 'download' && prior.web)
+        return panelAction(
+          id,
+          agent,
+          { op: 'download', stamp: data.stamp, id: current, version: data.version },
+          () => live() && cwd() === data.cwd
+        )
+      if (data.op === 'follow') {
+        const task = typeof data.task === 'string' && data.task.trim()
+        if (!task || task.length > 3000) return { error: '请输入 1 到 3000 字的修改意见。' }
+        return {
+          message: await dispatch(id, (prior.web ? 'web-edit ' : 'feedback ') + current + ' ' + task)
+        }
+      }
+      if (prior.web || prior.done !== 'passed') return { error: '仅可操作验收通过的本机工程。' }
+      return { message: await dispatch(id, data.op + ' ' + current) }
+    }
+    if (data.op === 'cancel' && delivery(prior) && data.stamp === revision(prior))
+      return { message: await dispatch(id, 'cancel ' + prior.code) }
+    if (
+      data.op === 'preview' &&
+      (!['project', 'site', 'web'].includes(data.mode) ||
+        !data.cwd ||
+        data.cwd !== cwd() ||
+        typeof data.task !== 'string')
+    )
+      return { error: '请重新核对当前本机工作区。' }
+    const result = await panelAction(
+      id,
+      agent,
+      {
+        op: data.op,
+        stamp: data.stamp,
+        task: data.task,
+        entry: data.entry,
+        cwd: data.cwd,
+        routes: data.routes,
+        mode: data.mode
+      },
+      () => live() && cwd() === data.cwd
+    )
+    if (data.op === 'state') {
+      result.cwd = cwd()
+      const job = jobs.get(id)
+      if (prior !== job || result.refresh) return { refresh: true }
+      result.follow = matching(job)
+      result.canApply = result.follow && !job.web && job.done === 'passed'
+      if (delivery(job)) {
+        result.digest = job.digest
+        result.detail =
+          job.prompt.split('\n').slice(0, -2).join('\n') + '\n请在 5 分钟内核对目录和文件后确认写入。'
+      }
+      if (job?.done === 'applied') {
+        result.status = '已写入'
+        result.detail = job.receipt.split('。继续修改')[0] + '\n' + job.deliveryRoot
+      }
+      if (result.phase === 'finished' && result.follow)
+        result.detail = result.detail
+          .split('\n')
+          .filter((line) => !/^(继续修改|显示补丁|预检写入|上版 ).*\/weave /.test(line))
+          .join('\n')
+      if (job?.cancelled) result.status = '已取消'
+      if (job?.clarified && folder && job.sourceFolder === folder && folder.root === result.cwd) {
+        result.entries = [
+          ...new Set([...job.suggestions.filter((f) => folder.files.includes(f)), ...folder.files])
+        ]
+        result.detail = ''
+      }
+    }
+    return result
+  }
+  dispatch.openPanel = async (session, agent, open, parent) => {
+    const { launchPanel } = await import(pathToFileURL(join(root, '../dsh/panel.mjs')).href)
+    const close = await launchPanel((data) => panelAction(session, agent, data), open, parent)
+    panels.get(session)?.close()
+    panels.set(session, { agent, close })
+  }
   dispatch.close = () => {
+    for (const panel of panels.values()) panel.close()
+    panels.clear()
     for (const j of jobs.values()) if (!j.closed) stop(j)
   }
   return dispatch
@@ -1643,6 +2326,7 @@ const states = {
   budget_reached: '达到调用上限',
   rejected: '已拒绝',
   failed: '失败',
+  changes_requested: '要求返工',
   completed: '完成'
 }
 const stages = {
@@ -1654,7 +2338,7 @@ const stages = {
   restore: '恢复候选'
 }
 const help =
-  'AgentWeave · DSH 模型协作 · /aw 和 /weave 通用\n/weave 用当前模型 新建网页 需求  一句话预览\n/weave 当前模型  绑定当前 DSH 模型到四阶段\n/weave 当前配置  对照会话模型与分工\n/weave 当前工程 或 当前网页  选择 DSH 本机目录\n/weave 复测  在 Edge 重新检查当前网页，可追加 click:#go => #state = 完成\n/weave 工程地图  导出和引用关系\n/weave 查找 关键词  本地模块搜索\n/weave 打开网页 目录  只读导入本地单页\n/weave 打开作品 编号  续改已有版本\n/weave 保存 名称 · /weave 加载 名称  恢复工程或网页和模型\n/weave 退出网页  结束网页续改\n/weave web 需求  新建离线网页或小游戏\n/weave 试玩  查看当前作品路径\n/weave web-edit 编号 修改意见  续改历史作品\n/weave models  当前供应商与模型编号\n/weave use 1 2 3 1  设置本会话模型（也可只填一个）\n/weave stage 审查 2  单独更换一个阶段\n/weave limits  设置输出上限和返工开关\n/weave mode edits  启用局部替换，full 恢复完整文件\n/weave preset  列出本机模板或保存和加载分工\n/weave recent  最近工程任务\n/weave reopen 编号  重新打开任务所在目录\n/weave open 本机绝对目录  列出 JS 或 TS 文件\n/weave ask 自然语言需求  本机匹配模块和只读依赖\n/weave choose 1 auto  保留需求重新选范围\n/weave files 关键词  搜索已打开工程的文件\n/weave do 1 +src/new.js auto -- 需求  一步预览\n/weave scope 1 @2 +src/new.js  可改、只读、新建\n/weave build 需求  设计计划与验收\n/weave feedback 运行编号前八位 修改意见  继承候选与测试\n/weave extend 编号 +src/new.js -- 修改意见  扩大范围\n/weave history 编号  追溯本次及上游版本\n/weave delta 编号  查看本轮相对上一版的差异\n/weave diff 编号  显示验收补丁\n/weave verify 编号  只读核对原工程与候选\n/weave test 编号  对当前磁盘重跑验收，不调用模型\n/weave fix 编号  基于磁盘版本预览回归修复\n/weave apply 编号  复测后另行确认写入\n/weave task add 返回两个整数之和  创建自定义 JS 函数\n/weave case [2,3] => 5  添加测试，可重复\n/weave preview  预览自定义任务\n/weave projects  列出内置和登记工程\n/weave code 编号  显示通过验收的自定义函数\n/weave redo 编号  编辑响应无效时恢复原计划\n/weave review 编号  复测后仅重试中断的审查\n/weave recover 编号  仅复测恢复已审查补丁\n/weave run checkout 1 2 3 1  预览规划、编程、返工、审查分工（可只填一个编号）\n可选 checkout、inventory、budget、invoice、cross-platform\n/weave 开始 或 /weave 启动  提交规划，可能计费\n/weave 重试 八位编号  重新预览规划被阻止的新网页\n/weave 进度  查看进度和计划\n/weave expect 编号 文件 函数 [2,3] => 5  补充用例\n/weave 批准  批准后编程\n/weave 拒绝  拒绝计划\n/weave 取消  取消\n只读查询 /weave list、/weave latest、/weave failed、/weave 运行编号\n网页 http://127.0.0.1:4173/'
+  'AgentWeave · DSH 模型协作 · /aw 和 /weave 通用\n/weave 用当前模型 新建网页 需求  一句话预览\n/weave 当前模型  绑定当前 DSH 模型到四阶段\n/weave 当前配置  对照会话模型与分工\n/aw 模型 关键词  按供应商或模型筛选\n/aw 分工 规划=1 编程=2 返工=2 审查=3\n/aw 路由  核对目录和输出上限\n/aw 模板 · /aw 保存模板 名称 · /aw 使用模板 名称\n/aw 对比 旧编号 新编号  对比阶段和用量\n/weave 当前工程 或 当前网页  选择 DSH 本机目录\n/weave 复测  在 Edge 重新检查当前网页，可追加 click:#go => #state = 完成\n/weave 工程地图  导出和引用关系\n/weave 查找 关键词  本地模块搜索\n/weave 打开网页 目录  只读导入本地单页\n/weave 打开作品 编号  续改已有版本\n/weave 保存 名称 · /weave 加载 名称  恢复工程或网页和模型\n/weave 退出网页  结束网页续改\n/weave web 需求  新建离线网页或小游戏\n/weave 试玩  查看当前作品路径\n/weave web-edit 编号 修改意见  续改历史作品\n/weave models  当前供应商与模型编号\n/weave use 1 2 3 1  设置本会话模型（也可只填一个）\n/weave stage 审查 2  单独更换一个阶段\n/weave limits  设置输出上限和返工开关\n/weave mode edits  启用局部替换，full 恢复完整文件\n/weave preset  列出本机模板或保存和加载分工\n/weave recent  最近工程任务\n/weave reopen 编号  重新打开任务所在目录\n/weave open 本机绝对目录  列出 JS 或 TS 文件\n/weave ask 自然语言需求  本机匹配模块和只读依赖\n/weave choose 1 auto  保留需求重新选范围\n/weave files 关键词  搜索已打开工程的文件\n/weave do 1 +src/new.js auto -- 需求  一步预览\n/weave scope 1 @2 +src/new.js  可改、只读、新建\n/weave build 需求  设计计划与验收\n/weave feedback 运行编号前八位 修改意见  继承候选与测试\n/weave extend 编号 +src/new.js -- 修改意见  扩大范围\n/weave history 编号  追溯本次及上游版本\n/weave delta 编号  查看本轮相对上一版的差异\n/weave diff 编号  显示验收补丁\n/weave verify 编号  只读核对原工程与候选\n/weave test 编号  对当前磁盘重跑验收，不调用模型\n/weave fix 编号  基于磁盘版本预览回归修复\n/weave apply 编号  复测后另行确认写入\n/weave task add 返回两个整数之和  创建自定义 JS 函数\n/weave case [2,3] => 5  添加测试，可重复\n/weave preview  预览自定义任务\n/weave projects  列出内置和登记工程\n/weave code 编号  显示通过验收的自定义函数\n/weave redo 编号  编辑响应无效时恢复原计划\n/weave review 编号  复测后仅重试中断的审查\n/weave recover 编号  仅复测恢复已审查补丁\n/weave run checkout 1 2 3 1  预览规划、编程、返工、审查分工（可只填一个编号）\n可选 checkout、inventory、budget、invoice、cross-platform\n/weave 开始 或 /weave 启动  提交规划，可能计费\n/weave 重试 八位编号  重新预览规划被阻止的新网页\n/weave 进度  查看进度和计划\n/weave expect 编号 文件 函数 [2,3] => 5  补充用例\n/weave 批准  批准后编程\n/weave 拒绝  拒绝计划\n/weave 取消  取消\n只读查询 /weave list、/weave latest、/weave failed、/weave 运行编号\n网页 http://127.0.0.1:4173/'
 const clean = (s, limit = 180) =>
   String(s ?? '')
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069<>]/g, ' ')
@@ -1675,9 +2359,73 @@ function summary(r) {
   return [
     r.id.slice(0, 8),
     clean(r.project),
-    states[r.status] ?? '未知',
+    interruptedWeb(r) ? '调用中断' : (states[r.status] ?? '未知'),
     score(r.events.findLast((e) => e.report)?.report)
   ].join(' · ')
+}
+function compareRuns(runs) {
+  const known = (n) => Number.isSafeInteger(n) && n >= 0
+  const lines = ['运行对比 · 仅本机记录']
+  for (const [i, r] of runs.entries()) {
+    lines.push((i ? 'B' : 'A') + ' · ' + summary(r))
+    let input = 0,
+      output = 0,
+      unknown = 0,
+      requests = 0,
+      missing = 0,
+      elapsed = 0
+    const events = r.events.filter((e) => e.target && sequence.includes(e.stage))
+    for (const e of events) {
+      const t = e.target
+      const usage = e.usage
+      const measured = known(usage?.input) && known(usage?.output)
+      if (measured) {
+        input += usage.input
+        output += usage.output
+      } else unknown++
+      if (known(e.requests)) requests += e.requests
+      else missing++
+      if (known(e.ms)) elapsed += e.ms
+      lines.push(
+        [
+          stages[e.stage],
+          clean(t.platform),
+          clean(t.provider) + ' / ' + clean(t.model),
+          states[e.state] ?? '未知',
+          e.observed
+            ? '观测 ' + clean(e.observed)
+            : e.confirmed === t.model && e.confirmed
+              ? '已确认路由'
+              : '未确认',
+          known(e.ms) ? (e.ms / 1000).toFixed(2) + ' 秒' : '耗时未知',
+          measured ? usage.input + ' 入 / ' + usage.output + ' 出' : '用量未知'
+        ].join(' · ')
+      )
+    }
+    lines.push(
+      '已记录请求 ' +
+        requests +
+        (missing ? '（另有 ' + missing + ' 阶段次数未知）' : '') +
+        ' · 返工阶段 ' +
+        events.filter((e) => e.stage === 'repair').length +
+        ' 次 · 已记录模型耗时 ' +
+        (elapsed / 1000).toFixed(2) +
+        ' 秒',
+      '已知 Token ' +
+        input +
+        ' 入 / ' +
+        output +
+        ' 出' +
+        (unknown ? ' · ' + unknown + ' 阶段用量未知' : '')
+    )
+  }
+  lines.push(
+    runs[0].spec?.task && runs[0].spec.task === runs[1].spec?.task
+      ? '需求文字一致，仍需核对输入与验收条件。'
+      : '需求不同或记录不完整，请分别核对验收条件。',
+    'DSH 路由确认不代表上游观测。费用未知，未查询账单。'
+  )
+  return lines.join('\n')
 }
 async function local(path, limit) {
   const stat = await lstat(path)
@@ -1701,15 +2449,48 @@ const reasons = {
   input: '参数解析失败',
   typecheck: '未执行'
 }
+function interruptedWeb(r) {
+  const last = r.events?.at(-1)
+  return (
+    r.project === 'web-app' &&
+    r.status === 'reconcile' &&
+    last?.state === 'reconcile' &&
+    [
+      'transport',
+      'timeout',
+      'output_limit',
+      'incomplete',
+      'stop',
+      'route',
+      'catalog',
+      'token_limit',
+      'output',
+      'stream'
+    ].includes(last.errorCode) &&
+    ['build', 'repair'].includes(last.stage)
+  )
+}
+function canRestore(r) {
+  return (
+    !!r.ended &&
+    !r.origin &&
+    !r.parent &&
+    typeof r.spec?.task === 'string' &&
+    r.spec.task.length <= 3000 &&
+    (retryableWebPlan(r) || interruptedWeb(r))
+  )
+}
 function retryableWebPlan(r) {
   return (
     r.project === 'web-app' &&
     !r.origin &&
     !r.parent &&
     r.status === 'blocked' &&
-    r.events?.length === 1 &&
-    r.events[0]?.stage === 'plan' &&
-    ['invalid_checks', 'invalid_plan', 'malformed_output'].includes(r.events[0].errorCode) &&
+    ((r.events?.length === 1 &&
+      r.events[0]?.stage === 'plan' &&
+      ['invalid_checks', 'invalid_plan', 'malformed_output'].includes(r.events[0].errorCode)) ||
+      (['build', 'repair'].includes(r.events?.at(-1)?.stage) &&
+        ['invalid_edit', 'malformed_output'].includes(r.events.at(-1).errorCode))) &&
     typeof r.spec?.task === 'string' &&
     !!r.spec.task.trim() &&
     r.spec.task.length <= 4000
@@ -1717,6 +2498,44 @@ function retryableWebPlan(r) {
 }
 async function details(root, r) {
   const lines = [summary(r), new Date(r.started).toLocaleString('zh-CN')]
+  if (
+    r.project === 'web-app' &&
+    r.events.at(-1)?.errorCode === 'invalid_edit' &&
+    r.spec?.editMode !== 'edits'
+  ) {
+    const issues = new Map([
+      ['fields', '必须只返回 html、css、js 三个字段。'],
+      ['html_tag', 'HTML 含禁用标签，请只返回正文片段。'],
+      ['style_tag', 'CSS 中包含结束标签。'],
+      ['script_tag', 'JS 中包含结束标签。']
+    ])
+    const reason = ['html', 'css', 'js'].includes(r.webIssue)
+      ? r.webIssue + ' 必须是非空字符串，不含空字符且不超过 96000 字节。'
+      : (issues.get(r.webIssue) ?? '请让模型分别返回 HTML 正文、纯 CSS 和纯 JS，不含文档头或脚本标签。')
+    lines.push('网页源码校验未通过。' + reason)
+  }
+  if (interruptedWeb(r)) {
+    const e = r.events.at(-1)
+    const reason =
+      {
+        timeout: '请求超时',
+        output_limit:
+          r.spec?.outputLimits?.[e.stage] === 'auto'
+            ? 'DSH 报告达到输出上限，本次插件未指定 Token 数量，请核对模型或供应商限制'
+            : '模型报告达到输出上限，可清空该阶段上限以跟随 DSH',
+        incomplete: '响应流未完整结束',
+        stop: '模型异常停止',
+        route: '模型路由不匹配',
+        catalog: '模型目录未匹配',
+        token_limit: '输出上限配置不匹配',
+        output: '输出格式或大小不符合限制',
+        stream: '响应流格式异常'
+      }[e.errorCode] ?? '未收到可用的模型结果，具体原因未知'
+    lines.push(
+      reason + ' · ' + Math.round(e.ms / 1000) + ' 秒。请核对上游请求已停止后再预览，重复调用可能计费。'
+    )
+    if (historyMode(r) === 'candidate') lines.push('已保留未通过验收的候选代码，可从项目历史继续修复。')
+  }
   if (
     r.contractSha256 &&
     r.inputVersion &&
@@ -1755,6 +2574,7 @@ async function details(root, r) {
   for (const e of r.events) {
     if (e.report) {
       const errors = e.report.failures
+      if (e.report.failedAction) lines.push('未能完成操作 · ' + clean(e.report.failedAction))
       lines.push(
         '验收 ' + score(e.report) + (e.report.diagnostics ? ' · 类型检查未通过，未运行行为用例' : '')
       )
@@ -1780,7 +2600,7 @@ async function details(root, r) {
           stages[e.stage] ?? '阶段',
           e.target?.platform === 'dsh-api' ? e.target.provider : e.target?.platform,
           e.observed ?? e.target?.model,
-          states[e.state],
+          interruptedWeb(r) && e === r.events.at(-1) ? '调用中断' : states[e.state],
           e.usage?.input != null && e.usage?.output != null
             ? 'Token ' + e.usage.input + ' 入 / ' + e.usage.output + ' 出'
             : undefined,
@@ -1827,7 +2647,11 @@ async function details(root, r) {
           ' 修改要求。'
       )
     if (r.status === 'needs_review')
-      lines.push('浏览器验收或审查未通过，未发布试玩文件。可以继续提出修改意见。')
+      lines.push(
+        webResult(r)
+          ? '浏览器验收通过，模型审查仍有意见。可在面板下载候选试玩，或载入审查意见继续修改。'
+          : '浏览器验收未通过，未发布试玩文件。可以继续提出修改意见。'
+      )
     if (r.status === 'verification_error')
       lines.push('Edge 验收未完成，请检查本机 Edge 是否可正常启动。')
     if (r.status === 'passed') {
@@ -1911,27 +2735,136 @@ async function history(root, current) {
     '已知 Token ' + incoming + ' 入 / ' + outgoing + ' 出 · 缺少用量 ' + unknown + ' 阶段 · 非账单'
   ].join('\n')
 }
+function webChange(r) {
+  if (r.project !== 'web-app' || !r.parent || typeof r.spec?.task !== 'string') return ''
+  const parts = r.spec.task.split('\n修改意见，保留其他功能：\n')
+  return parts.length > 1 ? parts.at(-1) : ''
+}
+function webResult(r) {
+  if (r.project !== 'web-app' || !r.ended || !['passed', 'needs_review'].includes(r.status)) return
+  const check = r.events.findLast((e) => e.stage === 'check')
+  if (
+    check?.state !== 'passed' ||
+    check.report?.passed !== true ||
+    !check.report.count ||
+    check.report.failures?.length !== 0 ||
+    !/^[a-f0-9]{64}$/.test(check.report.version)
+  )
+    return
+  const review = r.events.findLast((e) => e.stage === 'review')
+  return {
+    id: r.id.slice(0, 8),
+    version: check.report.version,
+    count: check.report.count,
+    candidate: r.status === 'needs_review',
+    reason: clean(review?.reason, 300)
+  }
+}
+function historyMode(r) {
+  if (
+    r.ended &&
+    uuid.test(r.parent) &&
+    interruptedWeb(r) &&
+    r.events[0]?.stage === 'restore' &&
+    r.events.at(-1)?.stage === 'repair' &&
+    !r.events.some((e) => e.stage === 'check')
+  )
+    return 'resumeReview'
+  if (
+    r.ended &&
+    interruptedWeb(r) &&
+    r.events.at(-1).stage === 'repair' &&
+    r.events.some((e) => e.stage === 'check' && e.report?.version && !e.report.passed)
+  )
+    return 'candidate'
+  if (canRestore(r)) return 'web'
+  if (
+    r.ended &&
+    uuid.test(r.parent) &&
+    webChange(r) &&
+    webChange(r).length <= 3000 &&
+    !['passed', 'needs_review'].includes(r.status)
+  )
+    return 'retry'
+  if (
+    r.ended &&
+    ['passed', 'needs_review'].includes(r.status) &&
+    (r.project === 'web-app' || /^work-[a-f0-9-]{36}\.json$/.test(r.project))
+  )
+    return 'follow'
+  return 'view'
+}
+async function panelHistory(root) {
+  const runs = await readRuns(root, 'list', false)
+  const index = new Map(runs.map((r) => [r.id, r]))
+  return runs.map((r) => {
+    let base = r
+    const seen = new Set()
+    while (index.has(base.parent) && !seen.has(base.id)) {
+      seen.add(base.id)
+      base = index.get(base.parent)
+    }
+    const kind = r.project === 'web-app' ? '网页' : r.project.startsWith('work-') ? '工程' : '记录'
+    const title = clean(webChange(r) || r.spec?.task || r.project, 100)
+    const group = kind === '记录' ? r.project : kind + ' · ' + clean(base.spec?.task || base.project, 34)
+    return {
+      id: r.id.slice(0, 8),
+      title,
+      projectTitle: clean(base.spec?.task || base.project, 36),
+      group,
+      groupId: kind === '记录' ? group : base.id,
+      started: r.started,
+      mode: historyMode(r),
+      status: interruptedWeb(r) ? '调用中断' : (states[r.status] ?? '未完成')
+    }
+  })
+}
 export async function query(root, input = '') {
+  const pair = input
+    .trim()
+    .match(/^compare\s+([0-9a-f]{8})\s+([0-9a-f]{8})$/)
+    ?.slice(1)
   const code = input.trim().match(/^code\s+([0-9a-f]{8})$/)
   const diff = input.trim().match(/^(?:diff|delta)\s+([0-9a-f]{8})$/)
   const lineage = input.trim().match(/^history\s+([0-9a-f]{8})$/)
   const arg = code?.[1] ?? diff?.[1] ?? lineage?.[1] ?? (input.trim().toLowerCase() || 'list')
   if (arg === 'help') return help
   const byId = /^[a-f0-9]{6,32}$/.test(arg) || uuid.test(arg)
-  if (!byId && !['list', 'latest', 'failed', 'sites'].includes(arg)) return help
+  if (!pair && !byId && !['list', 'latest', 'failed', 'sites'].includes(arg)) return help
+  const runs = await readRuns(root, arg, byId, pair)
+  if (typeof runs === 'string') return runs
+  return formatRuns(root, runs, arg, byId, pair, code, diff, lineage)
+}
+async function readRuns(root, arg, byId, pair) {
   if (!(await lstat(root)).isDirectory()) throw Error('missing')
   const ids = (await readdir(root, { withFileTypes: true }))
     .filter(
       (d) =>
-        d.isDirectory() && !d.isSymbolicLink() && uuid.test(d.name) && (!byId || d.name.startsWith(arg))
+        d.isDirectory() &&
+        !d.isSymbolicLink() &&
+        uuid.test(d.name) &&
+        (!byId || d.name.startsWith(arg)) &&
+        (!pair || pair.includes(d.name.slice(0, 8)))
     )
     .map((d) => d.name)
   if (byId && ids.length > 1) return '编号不唯一，请输入更长的运行编号。'
+  if (
+    pair &&
+    (pair[0] === pair[1] || pair.some((key) => ids.filter((id) => id.startsWith(key)).length !== 1))
+  )
+    return '运行编号缺失或不唯一，请用 /weave list 核对。'
   const runs = []
   for (const id of ids) {
     try {
       const r = JSON.parse(await local(join(root, id, 'report.json'), 1_000_000))
-      if (r.id !== id || !r.project || !Array.isArray(r.events) || !Number.isFinite(r.started)) continue
+      if (
+        r.id !== id ||
+        typeof r.project !== 'string' ||
+        !r.project ||
+        !Array.isArray(r.events) ||
+        !Number.isFinite(r.started)
+      )
+        continue
       if (arg === 'failed' && (!r.ended || r.status === 'passed' || r.status === 'cancelled')) continue
       if (arg !== 'sites' || r.project === 'web-app') runs.push(r)
     } catch {
@@ -1939,6 +2872,13 @@ export async function query(root, input = '') {
     }
   }
   runs.sort((a, b) => b.started - a.started)
+  return runs
+}
+async function formatRuns(root, runs, arg, byId, pair, code, diff, lineage) {
+  if (pair)
+    return runs.length === 2
+      ? compareRuns(pair.map((key) => runs.find((r) => r.id.startsWith(key))))
+      : '无法读取两份完整的运行报告。'
   if (arg === 'sites')
     return [
       '最近网页作品 · /weave web 新需求',
@@ -2010,10 +2950,68 @@ export function apply(ctx, config) {
     }
   })
   ctx.on?.('dispose', dispatch.close)
+  ctx.inject?.(['webServer', 'agents'], (scope) => {
+    scope.effect(() =>
+      scope.webServer.register({
+        kind: 'exact',
+        path: '/agentweave/launch',
+        auth: 'required',
+        async handler(req, res, peer) {
+          res.setHeader('Cache-Control', 'no-store')
+          const deny = (status) => {
+            res.writeHead(status)
+            res.end()
+          }
+          const id = req.headers['x-agentweave-session']
+          if (
+            req.method !== 'POST' ||
+            peer?.principal?.kind !== 'owner' ||
+            typeof id !== 'string' ||
+            !id ||
+            id.length > 200
+          )
+            return deny(403)
+          const origin = req.headers.origin
+          if (origin && origin !== 'http://' + req.headers.host) return deny(403)
+          try {
+            const agent = scope.agents.get(id)
+            if (!agent || agent.session?.id !== id) return deny(409)
+            if (req.headers['x-agentweave-composer'] === '1') {
+              let raw = ''
+              req.setEncoding('utf8')
+              for await (const chunk of req) {
+                raw += chunk
+                if (raw.length > 32768) return deny(413)
+              }
+              const live = () => scope.agents.get(id) === agent
+              if (!live()) return deny(409)
+              const result = await dispatch.composer(id, agent, JSON.parse(raw), live)
+              res.writeHead(200, { 'Content-Type': 'application/json' })
+              res.end(JSON.stringify(result))
+              return
+            }
+            let url
+            await dispatch.openPanel(
+              id,
+              agent,
+              (address) => {
+                url = address
+              },
+              origin || 'dsh-app://app'
+            )
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ url }))
+          } catch {
+            deny(503)
+          }
+        }
+      })
+    )
+  })
   const definition = {
     description: 'AgentWeave · 使用 DSH 模型开发、审批与验收',
     input: {
-      hint: '当前模型 | 当前工程 | 当前网页 | web 新建需求 | 进度 | 试玩'
+      hint: '面板 | 当前模型 | 当前工程 | 当前网页 | web 新建需求 | 进度 | 试玩'
     },
     recordInput: false,
     async handler({ rawInput, agent }) {

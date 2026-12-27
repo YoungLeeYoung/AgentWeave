@@ -98,6 +98,13 @@ async function testFlow(def, shortcut) {
         ?.split(' ')[0]
   )
   assert.ok(ids.every(Boolean), menu)
+  assert.match(await cmd('模型 critic-not-configured'), /无匹配模型/)
+  assert.match(
+    await cmd('分工 规划=' + ids[0] + ' 编程=' + ids[1] + ' 返工=' + ids[2] + ' 审查=' + ids[3]),
+    /审查 · second/
+  )
+  assert.match(await cmd('路由'), /编程 · second \/ build-demo · 目录匹配/)
+  assert.equal(seen.length, 0)
   const preview = await cmd('run checkout ' + ids.join(' '))
   const key = preview.match(/确认码 ([a-f0-9]{8})/)?.[1]
   assert.ok(key, preview)
@@ -138,6 +145,7 @@ async function testFlow(def, shortcut) {
   assert.match(await cmd('limits 1024 4096 0 1024'), /返工 关闭/)
   assert.match(await cmd('limits', 'different'), /规划 4096/)
   assert.match(await cmd('preset save daily'), /已保存/)
+  assert.match(await cmd('查看模板 daily'), /当前分工不变/)
   assert.match(await cmd('stage 审查 ' + ids[0]), /审查 · .*plan-demo/)
   assert.match(await cmd('preset load daily'), /审查 · .*review-demo/)
   assert.match(await cmd('task async:add 异步返回两个整数之和'), /异步/)
@@ -149,6 +157,9 @@ async function testFlow(def, shortcut) {
   const approve2 = await until(/审批编号/)
   await cmd('approve ' + approve2.match(/审批编号 ([a-f0-9]{8})/)[1])
   assert.match(await until(/补丁摘要匹配/), /2\/2/)
+  const comparison = await cmd('对比 ' + token + ' ' + approve2.match(/审批编号 ([a-f0-9]{8})/)[1])
+  assert.match(comparison, /返工阶段 1 次[\s\S]*返工阶段 0 次/)
+  assert.match(comparison, /费用未知/)
   assert.match(await cmd('code ' + approve2.match(/审批编号 ([a-f0-9]{8})/)[1]), /function add/)
   assert.deepEqual(seen, [...choices, choices[0], choices[1], choices[3]])
   assert.deepEqual(

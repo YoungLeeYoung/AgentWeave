@@ -18,7 +18,7 @@ export function setup(profile, action) {
   const bytes = readFileSync(config)
   const before = bytes.toString('utf8')
   if (!Buffer.from(before).equals(bytes)) throw Error('Invalid encoding')
-  const block = [
+  const legacy = [
     start,
     '- insert:',
     '    - id: agentweave-readonly',
@@ -28,10 +28,16 @@ export function setup(profile, action) {
     end,
     ''
   ].join('\n')
-  const priorBlock = block.replace(
+  const sidebar = pathToFileURL(fileURLToPath(new URL('./desktop/host.mjs', import.meta.url))).href
+  const block = legacy.replace(
+    end,
+    '    - id: agentweave-sidebar\n      name: ' + JSON.stringify(sidebar) + '\n' + end
+  )
+  const oldLocation = legacy.replace(
     JSON.stringify(root),
     JSON.stringify(join(root, '..', 'agent-stage-starter', 'agent-stage-starter', '.agentweave'))
   )
+  const priorBlock = before.includes('\n' + legacy) ? legacy : oldLocation
   const relocating = before.includes('\n' + priorBlock)
   const installed = before.includes('\n' + block) || relocating
   if (!installed && (before.includes(start) || before.includes('agentweave-readonly')))
@@ -43,6 +49,19 @@ export function setup(profile, action) {
     lstatSync(plugin).isFile() &&
     [
       '4c6b64c43c88bcb3f49cb527be5c9890257572adfc0ef7d15aadf8b1fad2393a',
+      '5baf62800bce0f4a69d2ca09d7297be51cf737fcb5b1152110ddb18c1ae295ca',
+      '97157ee9e6e52ad77cc27613a5aef4179a2699bbe87be8c75331cc7a1c27887f',
+      '7afe0c6c700d1949901b985ef86a30c530a11e515c92bc8871d4fab0df92f29a',
+      '8dd779f7654c373c27d898fa69423efc6ae1e39e3b340da0c1a58ef913cc009a',
+      'f31d3c5f35f2aeeac17dde80d3f7d580a6619f338496a18ed126d3fdd15babb2',
+      '3da3bb5f01ad200a643b75e7e0be3f9462d46ed2f9e65b3803cb3ce89708eba3',
+      'f23a123ef08449d93fd2fd60dcfc01d3aa23dc301b0c6b6e6d8ea67e9bfebd34',
+      '1a4b1d855c8bbaec25f7adae4cb056e1904d2c7ea02b9b427c8e6d8e4d09304b',
+      'fe5f0d566382594a069a275043c68835f57363f4fff26764705958125426024f',
+      'fd67a2ea54d8e8faa5691b9fe219986b1f0d5e550c512544a023f738e4c545c9',
+      'd8470e25fc672ede88ae8fc8ea020e01fd52ff25f678e9b21c6475ecf775bda0',
+      '3e532ede7fbd2d695a474c36b2b8ee85b81dec98354b5d63e41d5b8325b79b79',
+      'd0db7d71533f25f85e73f1932535d8998a70afa2add15d392ef10ff38c2cb368',
       'a052be91dfc0ffd85cbfc29fa4b2f66c91755e4a0ec2769ae7a7b22b86f48db2',
       'a7c2f8083a78f101ecfe8be42cd146c18aba11e120905cd0741d5443f087f4b7',
       '4704d380c777df11e387ed20c6f01e093c97d0bc5fba613beef2c48a79b9d660',

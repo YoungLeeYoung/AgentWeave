@@ -1,21 +1,21 @@
 import { chromium } from 'playwright-core'
 import { createHash } from 'node:crypto'
 
-export function renderSite({ html, css, js }) {
-  for (const value of [html, css, js])
+export function siteIssue({ html, css, js }) {
+  for (const [key, value] of Object.entries({ html, css, js }))
     if (
       typeof value !== 'string' ||
       !value.trim() ||
       Buffer.byteLength(value) > 96000 ||
       value.includes('\0')
     )
-      throw Error('invalid_edit')
-  if (
-    /<\/style/i.test(css) ||
-    /<\/script/i.test(js) ||
-    /<\s*(script|iframe|object|embed|base|meta|link|frame)\b/i.test(html)
-  )
-    throw Error('invalid_edit')
+      return key
+  if (/<\/style/i.test(css)) return 'style_tag'
+  if (/<\/script/i.test(js)) return 'script_tag'
+  if (/<\s*(script|iframe|object|embed|base|meta|link|frame)\b/i.test(html)) return 'html_tag'
+}
+export function renderSite({ html, css, js }) {
+  if (siteIssue({ html, css, js })) throw Error('invalid_edit')
   const policy =
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; connect-src 'none'; worker-src 'none'"
   const inner =
@@ -184,9 +184,11 @@ export async function checkSite(site, actions, signal, saveScreenshot, expected)
       (initial === null || initial !== (await readState())) && !(await shot()).equals(first)
     if (saveScreenshot) saveScreenshot(first)
     let changed = false,
+      failedAction,
       complete = true
     try {
       for (const action of actions) {
+        failedAction = action
         if (action.startsWith('click:')) await frame.locator(action.slice(6)).click({ timeout: 1200 })
         else {
           await frame.evaluate(() => window.focus())
@@ -195,6 +197,7 @@ export async function checkSite(site, actions, signal, saveScreenshot, expected)
         await page.waitForTimeout(130)
         await page.mouse.move(1099, 779)
         if (await updated()) changed = true
+        failedAction = undefined
       }
     } catch {
       complete = false
@@ -223,6 +226,7 @@ export async function checkSite(site, actions, signal, saveScreenshot, expected)
     const criteria = webCriteria(expected)
     return {
       passed: flags.every(Boolean),
+      ...(failedAction ? { failedAction } : {}),
       count: criteria.length,
       failures: criteria.filter((_, i) => !flags[i]),
       version: createHash('sha256').update(site).digest('hex')
