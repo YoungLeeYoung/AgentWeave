@@ -51,6 +51,39 @@ test('current disk replay reports drift and regression without changing a review
 })
 import { includeImports } from '../src/dependencies.ts'
 import { discover } from '../src/discovery.ts'
+import { projectMap } from '../src/module-index.ts'
+test('TS map and automatic read-only dependencies follow the same manifest', async (t) => {
+  const { dir } = fixture(t)
+  mkdirSync(join(dir, 'helpers'))
+  writeFileSync(join(dir, 'api.ts'), "export {cost} from './helpers'")
+  writeFileSync(join(dir, 'helpers/index.ts'), "export {cost} from '../base.js'")
+  writeFileSync(join(dir, 'base.ts'), 'export const cost=(x:number)=>x*2')
+  const { files } = await openFolder(dir)
+  const p = startWork({ root: dir, write: ['api.ts'], read: [], create: [], task: '完善 cost' })
+  assert.deepEqual((await includeImports(p, files)).read, ['helpers/index.ts', 'base.ts'])
+  const map = await projectMap(dir, files, 'helpers', 1)
+  assert.deepEqual(map.rows[0].imports, [files.indexOf('base.ts') + 1])
+  assert.deepEqual(map.rows[0].usedBy, [files.indexOf('api.ts') + 1])
+})
+test('module map links imports, ranks Chinese comments and never sends source', async (t) => {
+  const { dir } = fixture(t)
+  writeFileSync(
+    join(dir, 'billing.js'),
+    "import {one} from './math.js'\n/** 退款金额 PRIVATE_NOTE */\nexport function refundTotal(){return one}"
+  )
+  writeFileSync(join(dir, 'index.js'), "export {refundTotal as alias} from './billing.js'")
+  const { files } = await openFolder(dir)
+  const map = await projectMap(dir, files, '', 1)
+  const hit = map.rows.find((r) => r.file === 'billing.js')
+  assert.deepEqual(hit.imports, [files.indexOf('math.js') + 1])
+  assert.deepEqual(hit.usedBy, [files.indexOf('index.js') + 1])
+  assert.deepEqual(hit.names, ['refundTotal'])
+  assert.doesNotMatch(JSON.stringify(map), /PRIVATE_NOTE|return one/)
+  assert.equal((await projectMap(dir, files, '退款', 1)).total, 1)
+  const result = await discover({ root: dir, listed: files, limited: false, task: '修改退款金额的计算' })
+  assert.deepEqual(result.options, ['billing.js'])
+  assert.equal(result.write, undefined)
+})
 test('local entry matching prefers named files, handles collisions and skips guesses', async (t) => {
   const { dir } = fixture(t)
   mkdirSync(join(dir, 'lib'))
@@ -90,6 +123,34 @@ const item = (n, expected) => ({
 const first = [item(2, 4), item(0, 0)],
   next = [item(-1, 0), item(-2, 0)]
 const target = { platform: 'fixture', binding: 'demo', provider: 'demo', model: 'demo' }
+test('workspaces restore exact routes and directory without model requests or implicit approvals', async (t) => {
+  const { dir, root } = fixture(t)
+  let models = ['a', 'b']
+  const service = {
+    listProviders: () => [{ id: 'local' }],
+    listModels: async () => models.map((id) => ({ id }))
+  }
+  const cmd = desktop(service, { root })
+  assert.match(await cmd('a', ''), /尚未选择工程/)
+  await cmd('a', 'models')
+  await cmd('a', 'use 1 2 1 2')
+  await cmd('a', 'open ' + dir)
+  assert.match(await cmd('a', 'save 示例'), /已保存/)
+  assert.match(await cmd('a', 'save 示例'), /同名/)
+  assert.match(await cmd('a', 'save ../bad'), /名称限/)
+  const next = desktop(service, { root })
+  models.reverse()
+  assert.match(await next('b', 'spaces'), /load 示例/)
+  assert.match(await next('b', 'load 示例'), /规划 · local \/ a[\s\S]*审查 · local \/ b/)
+  assert.match(await next('b', 'files'), /math.js/)
+  assert.match(await next('b', '继续 增加减法'), /没有可继续/)
+  models = ['a']
+  assert.match(await next('b', 'load 示例'), /未加载/)
+  assert.match(await next('b', 'files'), /请先/)
+  assert.match(await next('b', 'use'), /请先/)
+  assert.match(await next('b', 'forget 示例'), /已删除/)
+  assert.ok(existsSync(join(dir, 'math.js')))
+})
 test('TypeScript entry discovery, automatic readonly imports, compact repair and verified delivery', async (t) => {
   const { dir, root } = fixture(t)
   writeFileSync(

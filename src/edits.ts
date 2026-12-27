@@ -2,7 +2,12 @@ import type { Files } from './project.ts'
 
 // Every anchor refers to the same immutable input. Never fuzzy-match, interpret a
 // replacement as a regex, or let one model edit change where another will land.
-export function expandEdits(files: Files, writable: string[], response: Record<string, unknown>): Files {
+export function expandEdits(
+  files: Files,
+  writable: string[],
+  response: Record<string, unknown>,
+  maxBytes = 48000
+): Files {
   const { edits } = response
   if (Object.keys(response).length !== 1 || !Array.isArray(edits) || !edits.length || edits.length > 32)
     throw Error('invalid_edit')
@@ -44,7 +49,7 @@ export function expandEdits(files: Files, writable: string[], response: Record<s
       cursor = item.end
     }
     code += source.slice(cursor)
-    if (!code.trim() || Buffer.byteLength(code) > 48000) throw Error('invalid_edit')
+    if (!code.trim() || Buffer.byteLength(code) > maxBytes) throw Error('invalid_edit')
     result[path] = code
   }
   return result

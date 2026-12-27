@@ -1,0 +1,268 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="frame-src &apos;none&apos;; object-src &apos;none&apos;"><title>AgentWeave · 本地预览</title><style>body{margin:0}iframe{display:block;border:0;width:100%;height:100dvh}</style><iframe title="Web app" sandbox="allow-scripts" referrerpolicy="no-referrer" srcdoc="&lt;!doctype html&gt;&lt;meta charset=&quot;utf-8&quot;&gt;&lt;meta http-equiv=&quot;Content-Security-Policy&quot; content=&quot;default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none'; connect-src 'none'; worker-src 'none'&quot;&gt;&lt;style&gt;* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background: radial-gradient(ellipse at 24% 10%, #18384a, transparent 62%), #090e20;
+  color: #eafafa;
+  font: 15px system-ui;
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+}
+main {
+  width: min(92vw, 480px);
+  padding: 24px 0;
+}
+header,
+footer {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+header {
+  justify-content: space-between;
+}
+h1 {
+  margin: 3px 0 0;
+  letter-spacing: 3px;
+  font-size: 34px;
+}
+small,
+aside {
+  font-size: 12px;
+  letter-spacing: 2px;
+  color: #80ccce;
+}
+.stat {
+  text-align: right;
+  color: #afc6d7;
+  font-size: 13px;
+}
+strong {
+  display: block;
+  font-size: 28px;
+  color: #76f9d9;
+}
+p {
+  color: #bbcedc;
+  font-size: clamp(12px, 3.6vw, 15px);
+  margin: 14px 0 22px;
+}
+b {
+  color: #ffcf82;
+}
+section {
+  touch-action: none;
+  user-select: none;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  grid-template-rows: repeat(5, 1fr);
+  aspect-ratio: 1;
+  gap: 1.6%;
+  padding: 2.6%;
+  border-radius: 6%;
+  border: 1px solid #375669;
+  background: #0c192bee;
+  box-shadow: 0 15px 48px #0004;
+}
+i {
+  display: grid;
+  place-items: center;
+  border-radius: 21%;
+  font: bold clamp(16px, 5.4vw, 32px) system-ui;
+  background: #192b40;
+  color: #0b1a2b;
+}
+i.long {
+  font-size: clamp(13px, 4vw, 23px);
+}
+i.star {
+  font-size: 38px;
+  color: #ffeabe;
+  background: radial-gradient(#986332, #2e2430 67%);
+  border-radius: 50%;
+  box-shadow: 0 0 22px #ffbe553d;
+  border: 1px solid #cb9051;
+}
+footer {
+  margin: 21px 0;
+}
+span {
+  flex: 1;
+  color: #93e5d5;
+  font-size: 14px;
+}
+button {
+  border: 1px solid #40586f;
+  color: white;
+  background: #17253b;
+  font: inherit;
+  border-radius: 12px;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+button:last-child {
+  background: #9cf3db;
+  color: #082632;
+  font-weight: bold;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+aside {
+  text-align: center;
+  color: #95a9c4;
+  letter-spacing: 1px;
+}
+&lt;/style&gt;&lt;body&gt;&lt;main&gt;
+  &lt;header&gt;
+    &lt;div&gt;
+      &lt;small&gt;ORBIT &amp;nbsp; / &amp;nbsp; 05&lt;/small&gt;
+      &lt;h1&gt;星核合流&lt;/h1&gt;
+    &lt;/div&gt;
+    &lt;div class=&quot;stat&quot;&gt;能量 &lt;strong id=&quot;score&quot;&gt;0&lt;/strong&gt;&lt;/div&gt;
+  &lt;/header&gt;
+  &lt;p&gt;绕过中央星核，合并同值晶体，抵达 &lt;b&gt;4096&lt;/b&gt;。&lt;/p&gt;
+  &lt;section id=&quot;board&quot; aria-label=&quot;五乘五棋盘&quot;&gt;&lt;/section&gt;
+  &lt;footer&gt;
+    &lt;span id=&quot;state&quot; aria-live=&quot;polite&quot;&gt;&lt;/span&gt;&lt;button id=&quot;undo&quot;&gt;撤一步&lt;/button
+    &gt;&lt;button id=&quot;reset&quot;&gt;重新开始&lt;/button&gt;
+  &lt;/footer&gt;
+  &lt;aside&gt;方向键 &amp;nbsp; / &amp;nbsp; WASD &amp;nbsp; / &amp;nbsp; 在棋盘上滑动&lt;/aside&gt;
+&lt;/main&gt;
+&lt;script&gt;const el = (id) =&gt; document.getElementById(id)
+const board = el('board')
+let cells, score, turn, previous, point
+function spawn() {
+  const empty = cells.flatMap((v, i) =&gt; (v ? [] : [i]))
+  if (empty.length) cells[empty[Math.floor(Math.random() * empty.length)]] = Math.random() &lt; 0.88 ? 2 : 4
+}
+function slide(direction) {
+  const next = cells.slice()
+  let gain = 0
+  function pack(indices) {
+    const values = indices.map((i) =&gt; cells[i]).filter(Boolean)
+    const row = []
+    for (let j = 0; j &lt; values.length; j++) {
+      let n = values[j]
+      if (n === values[j + 1]) {
+        n *= 2
+        gain += n
+        j++
+      }
+      row.push(n)
+    }
+    indices.forEach((i, j) =&gt; (next[i] = row[j] || 0))
+  }
+  for (let line = 0; line &lt; 5; line++) {
+    let indices = []
+    for (let k = 0; k &lt; 5; k++) {
+      const pos = direction % 2 ? 4 - k : k
+      const index = direction &lt; 2 ? line * 5 + pos : pos * 5 + line
+      if (index === 12) {
+        pack(indices)
+        indices = []
+      } else indices.push(index)
+    }
+    pack(indices)
+  }
+  return next.some((v, i) =&gt; v !== cells[i]) ? { next, gain } : null
+}
+function draw() {
+  board.replaceChildren(
+    ...cells.map((n) =&gt; {
+      const tile = document.createElement('i')
+      tile.textContent = n === -1 ? '✦' : n || ''
+      if (n === -1) tile.className = 'star'
+      if (n &gt; 0) {
+        tile.style.background = [
+          '#a1f7e3',
+          '#78d2ff',
+          '#b0acf9',
+          '#ffa9cd',
+          '#ffc087',
+          '#fff196',
+          '#50ebb6'
+        ][(Math.log2(n) - 1) % 7]
+        if (n &gt;= 1000) tile.className = 'long'
+      }
+      return tile
+    })
+  )
+  el('score').textContent = score
+  el('undo').disabled = !previous
+  el('state').textContent =
+    Math.max(...cells) &gt;= 4096
+      ? '抵达 4096！'
+      : ![0, 1, 2, 3].some(slide)
+        ? '无路可走'
+        : '第 ' + turn + ' 步'
+}
+function move(d) {
+  const result = slide(d)
+  if (!result) return
+  previous = { cells, score, turn }
+  cells = result.next
+  score += result.gain
+  turn++
+  spawn()
+  draw()
+}
+function reset() {
+  cells = Array(25).fill(0)
+  cells[12] = -1
+  cells[6] = cells[8] = 2
+  cells[17] = 4
+  spawn()
+  turn = score = 0
+  previous = null
+  draw()
+}
+function activate(id, action) {
+  const button = el(id)
+  button.onpointerup = (event) =&gt; {
+    if (
+      event.pointerType === 'touch' &amp;&amp;
+      event.isPrimary &amp;&amp;
+      document.elementFromPoint(event.clientX, event.clientY) === button
+    )
+      action()
+  }
+  button.onclick = (event) =&gt; {
+    if (event.pointerType !== 'touch') action()
+  }
+}
+activate('reset', reset)
+activate('undo', () =&gt; {
+  if (previous) {
+    ;({ cells, score, turn } = previous)
+    previous = null
+    draw()
+  }
+})
+window.addEventListener('keydown', (e) =&gt; {
+  const d = ['arrowleft', 'arrowright', 'arrowup', 'arrowdown', 'a', 'd', 'w', 's'].indexOf(
+    e.key.toLowerCase()
+  )
+  if (d &gt;= 0 &amp;&amp; !e.ctrlKey &amp;&amp; !e.metaKey &amp;&amp; !e.altKey) {
+    e.preventDefault()
+    move(d % 4)
+  }
+})
+board.onpointerdown = (e) =&gt; {
+  board.setPointerCapture(e.pointerId)
+  point = [e.clientX, e.clientY]
+}
+board.onpointercancel = () =&gt; (point = null)
+board.onpointerup = (e) =&gt; {
+  if (!point) return
+  const x = e.clientX - point[0],
+    y = e.clientY - point[1]
+  point = null
+  if (Math.max(Math.abs(x), Math.abs(y)) &gt; 18)
+    move(Math.abs(x) &gt; Math.abs(y) ? (x &lt; 0 ? 0 : 1) : y &lt; 0 ? 2 : 3)
+}
+reset()
+&lt;/script&gt;&lt;/body&gt;"></iframe></html>

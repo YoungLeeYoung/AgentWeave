@@ -49,6 +49,7 @@ export interface Workspace {
   changedFiles?(): string[]
 }
 export interface TaskDefinition {
+  proposalOnly?: boolean
   proposeChecks?: boolean
   criteria: string[]
   files: string[]
@@ -273,7 +274,7 @@ export async function runFlow(
     run.status = await work()
   } catch (error) {
     const rejected =
-      definition.proposeChecks &&
+      (definition.proposeChecks || definition.proposalOnly) &&
       event?.requests === 1 &&
       error instanceof Error &&
       ['invalid_edit', 'ambiguous_edit', 'overlapping_edit', 'malformed_output', 'no_change'].includes(

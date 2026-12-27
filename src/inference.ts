@@ -34,6 +34,7 @@ const interactiveSchema = object({
       name: string,
       file: string,
       fn: string,
+      async: { type: 'boolean' },
       args: { type: 'array', items: {} },
       expected: {}
     })
@@ -72,8 +73,11 @@ export function inferenceAdapter(project: Project, catalog: Target[], generate: 
           schema = interactiveSchema
           prompt = prompt.replace('in English', 'in the language of the task')
           prompt +=
-            '\nUse the language of the task for steps and test names. Prefer 2-4 small cases. For number inputs use JSON numbers, e.g. args [2,3] and expected 5, never numeric strings. Avoid unspecified behavior and floating point rounding ambiguities. Match parameter counts exactly. Cover each requested change first. For follow-ups test only new behavior. Design 2-4 NEW concrete JSON input/output examples that test named synchronous exports in the writable files. Include edge cases. Each file must be a writable path, fn the exported function identifier, args the argument array, expected a literal JSON value. No scripts. Use unique names. Do not repeat existing inputs. Prior fixed tests: ' +
+            '\nUse the language of the task for steps and test names. Prefer 2-4 small cases. For number inputs use JSON numbers, e.g. args [2,3] and expected 5, never numeric strings. Avoid unspecified behavior and floating point rounding ambiguities. Match parameter counts exactly. Cover each requested change first. For follow-ups test only new behavior. Design 2-4 NEW concrete JSON input/output examples that test named exports in the writable files. Include edge cases. Each file must be a writable path, fn the exported function identifier, args the argument array, expected a literal JSON value. No scripts. Use unique names. Do not repeat existing inputs. Prior fixed tests: ' +
             JSON.stringify(project.checks)
+          prompt =
+            prompt +
+            '\nSet async to true only for a function that should return a Promise, otherwise false. For async functions expected is the fulfilled JSON result. Preserve synchronous APIs unless explicitly changed. No I/O or timers.'
         }
       } else if (stage === 'review') {
         prompt =
@@ -179,6 +183,9 @@ export function inferenceAdapter(project: Project, catalog: Target[], generate: 
           JSON.stringify(project.checks) +
           '\nPreserve existing exports. Use named exports and relative ESM imports with explicit extensions like ./math.js. Output only library definitions, imports and named exports. No console, example calls, test code, require or module.exports. The sandbox has no console. Complete each file. Do not hardcode example outcomes.'
         if (compact) prompt = prompt.replace('Complete each file. ', '')
+        if (project.checks.some((c) => c.async))
+          prompt +=
+            '\nAn async:true case requires an actual Promise resolving to expected. Other cases require synchronous results. Only local microtasks are available. No timers, system access, network, or input mutation.'
         if (stage === 'repair' && !compact) prompt += '\nFailed candidate to correct: ' + input.code
       }
       if (files[0].endsWith('.ts')) {
@@ -187,7 +194,7 @@ export function inferenceAdapter(project: Project, catalog: Target[], generate: 
           .replace('original JavaScript sources', 'original TypeScript sources')
           .replace('single javascript code block', 'single typescript code block')
         prompt +=
-          '\nUse explicit parameter types. Import relative modules with .ts extensions. No external libraries.'
+          '\nUse explicit parameter types. Preserve existing relative TypeScript import conventions (.ts, .js alias or extensionless). Use .ts for new imports unless the project consistently uses another supported convention. No external libraries.'
         if (input.diagnostics?.length)
           prompt +=
             '\nPrevious implementation and compiler errors: ' +

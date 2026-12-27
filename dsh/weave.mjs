@@ -200,9 +200,14 @@ function scopeFor(folder, args, extension = false) {
 }
 export function desktop(llm, config) {
   const root = config.root
+  const prefix = () => (config.shortcut?.() === false ? '/weave' : '/aw')
+  const startHint = (code) =>
+    '5 分钟内发送 ' + prefix() + ' 开始 或 ' + prefix() + ' 取消（确认码 ' + code + '，可省略）'
   const selections = new Map(),
     drafts = new Map()
   const folders = new Map()
+  const sites = new Map()
+  const webRoots = new Map()
   const builtin = ['checkout', 'inventory', 'budget', 'invoice', 'cross-platform']
   const names = (targets) =>
     targets
@@ -213,13 +218,377 @@ export function desktop(llm, config) {
   const editModes = new Map()
   const jobs = new Map(),
     menus = new Map()
+  // Return a ready plan or final result in the same command when possible.
+  // Timing out here only ends the UI wait, never the underlying job.
+  async function nextUpdate(session, job) {
+    if (!job.closed && !job.done && !job.waiting) {
+      await new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer)
+          job.listeners.delete(finish)
+          resolve()
+        }
+        const timer = setTimeout(finish, 12000)
+        job.listeners ??= new Set()
+        job.listeners.add(finish)
+      })
+    }
+    if (jobs.get(session) !== job) return '会话已切换，请用 /weave recent 查看原任务。'
+    const status = await dispatch(session, 'status')
+    return !job.closed && !job.done && !job.waiting
+      ? status + '\n仍在执行。用 /weave 进度 查看，或 /weave 等待 获取下一步。'
+      : status
+  }
+  function notify(job) {
+    for (const finish of job.listeners ?? []) finish()
+  }
   function stop(j) {
     j.abort.abort()
     if (j.child.connected) j.child.send({ type: 'cancel' }, () => {})
     j.cancelled = true
   }
-  async function dispatch(session, input) {
+  async function dispatch(session, input, agent) {
+    input = (input ?? '').trim()
+    const active = jobs.get(session)
+    const folder = folders.get(session)
+    const current = sites.get(session) ?? folder?.current
+    if (session && !input) {
+      if (active && !active.closed && !active.done) return dispatch(session, 'status')
+      return [
+        'AgentWeave · ' +
+          (sites.has(session) ? '网页作品' : (webRoots.get(session) ?? folder?.root ?? '尚未选择工程')),
+        selections.has(session)
+          ? names(selections.get(session))
+          : '用 /weave 当前模型 沿用 DSH，或 /weave models 查看编号，再用 /weave use 1 2 3 1',
+        !current && !folder && !webRoots.has(session)
+          ? '一句话预览 /weave 用当前模型 新建网页 描述需求 或 /weave 用当前模型 当前工程 描述需求'
+          : '',
+        !folder
+          ? '/weave open 工程绝对路径 · 已保存的工作区 /weave spaces'
+          : '直接输入 /weave 你的开发需求，先预览再确认。',
+        '/weave web 新建网页或小游戏 · /weave 打开网页 目录 · /weave 作品',
+        webRoots.has(session) || sites.has(session)
+          ? '直接输入 /weave 修改需求 · /weave 退出网页 结束续改'
+          : '',
+        current
+          ? '当前版本 ' +
+            current +
+            ' · /weave 进度 · ' +
+            (sites.has(session) ? '/weave 试玩' : '/weave 差异') +
+            ' · /weave 继续 修改意见'
+          : '',
+        '/weave recent 最近工程 · /weave help 全部命令'
+      ]
+        .filter(Boolean)
+        .join('\n')
+    }
+    if (session) {
+      if (/^重试(?:\s|$)/.test(input)) return dispatch(session, 'web-retry ' + input.slice(2).trim())
+      const quick = input.match(/^(?:(用当前模型)\s+)?(新建网页|当前工程|当前网页)\s+([\s\S]+)$/)
+      if (quick) {
+        if (active && !active.closed && !active.done) return '请先结束当前任务。'
+        const [, native, kind, task] = quick
+        if (native) {
+          const outcome = await dispatch(session, '当前模型', agent)
+          if (!selections.has(session)) return outcome
+        }
+        if (!selections.has(session)) return '先 /weave 当前模型 或 /weave 模型 选择阶段模型。'
+        if (kind === '新建网页') return dispatch(session, 'web ' + task)
+        const opened = await dispatch(session, kind, agent)
+        if (kind === '当前工程' && !opened.startsWith('本机目录 ')) return opened
+        if (kind === '当前网页' && !opened.startsWith('已选择网页目录 ')) return opened
+        return dispatch(session, (kind === '当前工程' ? 'ask ' : 'web-import ') + task)
+      }
+      if (input === '当前模型' || input === '当前配置') {
+        const bind = input === '当前模型'
+        if (bind && active && !active.closed && !active.done) return '请先结束当前任务。'
+        if (bind) selections.delete(session)
+        let choice
+        try {
+          choice = agent?.model?.current?.()
+        } catch {}
+        if (!choice || typeof choice.provider !== 'string' || typeof choice.model !== 'string')
+          return '无法读取当前 DSH 会话模型。请用 /aw 模型 和 /aw 选模型 编号。'
+        if (!bind)
+          return (
+            'DSH 当前模型 · ' +
+            clean(choice.provider) +
+            ' / ' +
+            clean(choice.model) +
+            '\nAgentWeave · ' +
+            (selections.has(session)
+              ? '\n' + names(selections.get(session))
+              : '未选择。/aw 当前模型 将此模型用于四个阶段。')
+          )
+        let menu
+        try {
+          menu = await catalog(llm)
+        } catch {
+          return '模型目录读取失败，已清空选择。'
+        }
+        const match = menu.find((t) => t.provider === choice.provider && t.model === choice.model)
+        if (!match) return '当前模型不在 DSH 可用目录，已清空选择。请用 /aw 模型 重新选择。'
+        selections.set(
+          session,
+          sequence.map(() => match)
+        )
+        return (
+          '已按供应商和模型原名设置四个阶段。仅本会话生效，不跟随之后的切换。\n' +
+          names(selections.get(session)) +
+          '\n/aw 当前工程 · /aw 当前网页 · /aw web 新建需求'
+        )
+      }
+      if (input === '当前工程' || input === '当前网页') {
+        let dir
+        try {
+          dir = config.currentDirectory?.(agent?.session)
+        } catch {}
+        if (!dir || !isAbsolute(dir) || /[\r\n]/.test(dir))
+          return '当前 DSH 本机目录不可用或为远程会话。请明确指定本机目录。'
+        return dispatch(session, (input === '当前网页' ? '打开网页 ' : 'open ') + dir)
+      }
+      const contract = input.match(/^(异步|同步)\s+([a-f0-9]{8})\s+([1-9]\d?)$/)
+      if (contract)
+        return dispatch(
+          session,
+          'returns ' +
+            contract[2] +
+            ' ' +
+            contract[3] +
+            ' ' +
+            (contract[1] === '异步' ? 'async' : 'sync')
+        )
+      if (/^(工程地图|查找)(?:\s|$)/.test(input))
+        return dispatch(session, 'map ' + input.replace(/^(工程地图|查找)\s*/, ''))
+      if (/^选择\s+/.test(input)) return dispatch(session, 'choose ' + input.replace(/^选择\s+/, ''))
+      const alias = input.match(/^(保存|加载|选模型|打开工程)\s+(.+)$/)
+      if (alias)
+        return dispatch(
+          session,
+          { 保存: 'save', 加载: 'load', 选模型: 'use', 打开工程: 'open' }[alias[1]] + ' ' + alias[2]
+        )
+      if (/^(打开网页|退出网页|打开作品)(?:\s|$)/.test(input)) {
+        if (active && !active.closed && !active.done) return '请先结束当前任务。'
+        if (input === '退出网页') {
+          sites.delete(session)
+          webRoots.delete(session)
+          if (active?.web) jobs.delete(session)
+          return '已退出网页模式，保留历史作品。'
+        }
+        const id = input.match(/^打开作品\s+([a-f0-9]{8})$/)?.[1]
+        if (id) {
+          const ids = (await readdir(root, { withFileTypes: true })).filter(
+            (d) => d.isDirectory() && uuid.test(d.name) && d.name.startsWith(id)
+          )
+          if (ids.length !== 1) return '无法定位作品，请用 /weave 作品 查看编号。'
+          try {
+            const report = JSON.parse(await local(join(root, ids[0].name, 'report.json'), 1000000))
+            if (
+              report.id !== ids[0].name ||
+              report.project !== 'web-app' ||
+              !['passed', 'needs_review'].includes(report.status)
+            )
+              throw Error()
+          } catch {
+            return '这个编号没有可修改的网页作品。'
+          }
+          sites.set(session, id)
+          webRoots.delete(session)
+          jobs.delete(session)
+          return '已打开作品 ' + id + '，用 /weave 试玩 查看结果，直接输入 /weave 修改要求。'
+        }
+        const raw = input
+          .match(/^打开网页\s+(.+)$/)?.[1]
+          ?.trim()
+          .replace(/^"(.+)"$/, '$1')
+        if (!raw || !isAbsolute(raw) || /^[/\\]{2}/.test(raw))
+          return '用 /weave 打开网页 本机绝对目录 或 /weave 打开作品 八位编号'
+        try {
+          const dir = await realpath(raw)
+          if (
+            dir === parse(dir).root ||
+            relative(dir, resolve(raw)) ||
+            !(await lstat(dir)).isDirectory()
+          )
+            throw Error()
+          const entries = await readdir(dir)
+          if (
+            !entries.includes('index.html') &&
+            !['body.html', 'style.css', 'app.js'].every((f) => entries.includes(f))
+          )
+            throw Error()
+          webRoots.set(session, dir)
+          sites.delete(session)
+          jobs.delete(session)
+          folders.delete(session)
+          return (
+            '已选择网页目录 ' +
+            dir +
+            '，尚未发送源码。直接输入 /weave 修改需求，预览文件清单后再确认。原目录只读。'
+          )
+        } catch {
+          return '请选择含 index.html 或 body.html、style.css、app.js 的本机目录，不支持链接。'
+        }
+      }
+      if (input === '作品') return query(root, 'sites')
+      if (sites.has(session) && /^复测(?:\s|$)/.test(input))
+        return dispatch(session, 'web-test ' + current + ' ' + input.slice(2).trim())
+      if (input === '试玩')
+        return sites.has(session)
+          ? query(root, current)
+          : '用 /weave web 描述网页或游戏需求，或 /weave 作品 查看历史。'
+      if (sites.has(session) && /^(?:继续|续改|再改)[：:\s]+/.test(input))
+        return dispatch(
+          session,
+          'web-edit ' + current + ' ' + input.replace(/^(?:继续|续改|再改)[：:\s]+/, '')
+        )
+      if (/^网页[：:\s]+/.test(input))
+        return dispatch(session, 'web ' + input.replace(/^网页[：:\s]+/, ''))
+      if (input === '等待' && active?.started) return nextUpdate(session, active)
+      if (input === '等待') return dispatch(session, 'status')
+      const decision = input.match(/^(开始|启动|批准|拒绝|取消)(?:[\s：:]+([a-fA-F0-9]{8}))?$/)
+      if (decision) {
+        const op = { 开始: 'start', 启动: 'start', 批准: 'approve', 拒绝: 'reject', 取消: 'cancel' }[
+          decision[1]
+        ]
+        if (!active || active.done || active.closed || active.cancelled)
+          return '本会话没有可操作的任务。请查看 ' + prefix() + ' 进度。'
+        if (!decision[2]) {
+          if (op === 'start' && (!active.preview || active.started))
+            return '当前没有等待启动的任务。请查看 ' + prefix() + ' 进度。'
+          if ((op === 'approve' || op === 'reject') && !active.waiting)
+            return '当前没有等待审批的计划。请查看 ' + prefix() + ' 进度。'
+        }
+        return dispatch(
+          session,
+          op + ' ' + (decision[2]?.toLowerCase() ?? active.id?.slice(0, 8) ?? active.code)
+        )
+      }
+      if (/^(开始|启动|批准|取消|拒绝|确认写入)(?:\s|$)/.test(input))
+        return '请查看 /weave 进度。开始和批准可省略编号，写入原工程仍需确认码。'
+      const action = new Map([
+        ['进度', 'status'],
+        ['状态', 'status'],
+        ['帮助', 'help'],
+        ['模型', 'models'],
+        ['最近', 'recent'],
+        ['工作区', 'spaces']
+      ]).get(input)
+      if (action) return dispatch(session, action)
+      const shortcut = new Map([
+        ['差异', 'diff'],
+        ['复测', 'test'],
+        ['核对', 'verify'],
+        ['历史', 'history'],
+        ['写入预览', 'apply']
+      ]).get(input)
+      const follow = input.match(/^(?:继续|续改|再改)[：:\s]+([\s\S]+)$/)
+      if (shortcut || follow) {
+        if (sites.has(session) && shortcut && shortcut !== 'history')
+          return '网页生成独立文件，用 /weave 试玩 查看作品位置，或 /weave 继续 修改意见。'
+        if (!current) return '本会话没有可继续的版本。用 /weave recent 查找，再用 /weave reopen 编号。'
+        return dispatch(
+          session,
+          follow ? 'feedback ' + current + ' ' + follow[1] : shortcut + ' ' + current
+        )
+      }
+      if (input === '继续') return '请补充修改意见，例如 /weave 继续 增加空输入处理'
+      if (/^[\u4e00-\u9fff]/.test(input)) {
+        if (active && !active.closed && !active.done)
+          return '当前任务正在进行。用 /weave 进度 查看下一步。'
+        if (sites.has(session)) return dispatch(session, 'web-edit ' + current + ' ' + input)
+        if (webRoots.has(session)) return dispatch(session, 'web-import ' + input)
+        if (!folder && /(?:小游戏|网页|网站|浏览器游戏|2048)/.test(input))
+          return dispatch(session, 'web ' + input)
+        if (!folder)
+          return '请先 /weave open 工程绝对路径，或 /weave load 工作区名。新建网页可用 /weave web 需求'
+        if (!selections.has(session)) return '请先 /weave models，再 /weave use 选择模型。'
+        return dispatch(session, 'ask ' + input)
+      }
+    }
     const [cmd, ...args] = input.trim().split(/\s+/)
+    if (session && ['spaces', 'save', 'load', 'forget'].includes(cmd)) {
+      if (active && !active.closed && !active.done) return '请先完成或取消当前任务。'
+      const key = args[0]
+      if (cmd !== 'spaces' && (args.length !== 1 || !presetName.test(key)))
+        return '工作区名称限中文、小写字母、数字、短横线和下划线。'
+      try {
+        const dir = await presetDirectory(root)
+        if (cmd === 'spaces') {
+          const keys = (await readdir(dir))
+            .filter(
+              (f) => f.startsWith('space-') && f.endsWith('.json') && presetName.test(f.slice(6, -5))
+            )
+            .sort()
+          return [
+            '本机工作区',
+            ...keys.map((f) => '/weave load ' + f.slice(6, -5)),
+            '/weave save 名称 保存当前目录和四阶段模型。/weave forget 名称 删除快捷方式。'
+          ].join('\n')
+        }
+        const file = join(dir, 'space-' + key + '.json')
+        if (cmd === 'save') {
+          const selection = selections.get(session)
+          const site = sites.get(session)
+          const webDirectory = site ? undefined : webRoots.get(session)
+          if ((!folder && !site && !webDirectory) || !selection)
+            return '先打开工程、网页或作品，并用 /weave use 选择模型。'
+          const data = JSON.stringify({
+            ...(site ? { site } : webDirectory ? { webDirectory } : { directory: folder.root }),
+            routes: selection.map((t) => [t.provider, t.model])
+          })
+          if (Buffer.byteLength(data) > 16384) throw Error()
+          await writeFile(file, data, { flag: 'wx', mode: 0o600 })
+          return '已保存工作区 ' + key + '。新会话用 /weave load ' + key + ' 恢复目录和模型。'
+        }
+        const bytes = await local(file, 16384)
+        if (cmd === 'forget') {
+          await unlink(file)
+          return '已删除快捷方式，工程文件不变。'
+        }
+        const { directory, routes, site, webDirectory } = JSON.parse(bytes)
+        if (!Array.isArray(routes) || routes.length !== 4) throw Error()
+        if ([site, webDirectory, directory].filter(Boolean).length !== 1) throw Error()
+        const live = await catalog(llm)
+        const picked = routes.map((pair) => live.find((t) => t.binding === JSON.stringify(pair)))
+        if (picked.some((t) => !t)) throw Error()
+        if (site || webDirectory) {
+          if (site && !/^[a-f0-9]{8}$/.test(site)) throw Error()
+          const result = await dispatch(session, site ? '打开作品 ' + site : '打开网页 ' + webDirectory)
+          if (!result.startsWith(site ? '已打开作品' : '已选择网页目录')) throw Error()
+          folders.delete(session)
+          selections.set(session, picked)
+          return '已加载 ' + key + '\n' + result + '\n' + names(picked)
+        }
+        const opened = await openFolder(directory)
+        folders.set(session, opened)
+        webRoots.delete(session)
+        sites.delete(session)
+        selections.set(session, picked)
+        jobs.delete(session)
+        return (
+          '已加载 ' +
+          key +
+          ' · ' +
+          opened.root +
+          '\n' +
+          names(picked) +
+          '\n输出上限和编辑模式沿用本会话设置。直接输入 /weave 你的开发需求'
+        )
+      } catch (e) {
+        if (cmd === 'load') {
+          sites.delete(session)
+          webRoots.delete(session)
+          folders.delete(session)
+          selections.delete(session)
+          jobs.delete(session)
+          return '未加载，已清空工程和模型选择。请检查工作区名称、目录和供应商模型。'
+        }
+        return e.code === 'EEXIST'
+          ? '已有同名工作区，请换名。'
+          : '工作区操作失败，请检查名称和本地文件。'
+      }
+    }
     if (
       ![
         'models',
@@ -229,8 +598,14 @@ export function desktop(llm, config) {
         'mode',
         'open',
         'files',
+        'map',
         'do',
         'ask',
+        'web',
+        'web-import',
+        'web-test',
+        'web-retry',
+        'web-edit',
         'choose',
         'scope',
         'build',
@@ -256,6 +631,7 @@ export function desktop(llm, config) {
         'status',
         'approve',
         'revise',
+        'returns',
         'expect',
         'unexpect',
         'reject',
@@ -281,7 +657,7 @@ export function desktop(llm, config) {
     if (cmd === 'mode') {
       if (args.length === 1 && ['full', 'edits'].includes(args[0])) editModes.set(session, args[0])
       return (
-        '已有工程下次预览 · ' +
+        '已有工程及网页续改下次预览 · ' +
         (editModes.get(session) ?? 'full') +
         '\n/weave mode edits 只返回局部替换，适合大文件小修改。/weave mode full 返回完整文件。'
       )
@@ -378,6 +754,9 @@ export function desktop(llm, config) {
     if (j && !j.closed && !j.done && ['open', 'scope'].includes(cmd))
       return '任务执行中，不能变更工程范围。'
     if (cmd === 'open') {
+      webRoots.delete(session)
+      sites.delete(session)
+      jobs.delete(session)
       folders.delete(session)
       try {
         const folder = await openFolder(input.trim().slice(4))
@@ -385,6 +764,7 @@ export function desktop(llm, config) {
         return [
           '本机目录 ' + folder.root + ' · 尚未发送源码',
           listFiles(folder),
+          '本地浏览导出和引用关系 /weave 工程地图 · /weave 查找 关键词',
           folder.limited ? '仅列出部分文件，可打开更具体的子目录。' : '',
           '用 /weave files 关键词 搜索路径。用 /weave scope 1 @2 +src/new.js 选择可改、只读和新增文件。末尾加 auto 可在预览时补全只读依赖。',
           '也可一步预览 /weave do 1 auto -- 描述需求',
@@ -441,11 +821,11 @@ export function desktop(llm, config) {
       return (
         '本会话模型已选定\n' +
         names(picked) +
-        '\n下一步 /weave open 工程绝对目录 或 /weave task add 返回两个整数之和'
+        '\n下一步 /weave open 工程绝对目录 或 /weave web 描述网页或游戏需求'
       )
     }
     if (cmd === 'task') {
-      const m = input.trim().match(/^task\s+([A-Za-z_$][\w$]{0,63})\s+([\s\S]{1,3000})$/)
+      const m = input.trim().match(/^task\s+(?:async:)?([A-Za-z_$][\w$]{0,63})\s+([\s\S]{1,3000})$/)
       if (!m) return '示例 /weave task add 返回两个整数之和'
       if (
         /^(?:default|function|class|import|export|const|new|let|var|this|await|return|delete|yield|super|throw|break|case|try|catch|finally|for|if|else|do|while|switch|continue|in|of|typeof|void|true|false|null|instanceof|extends|with|debugger|enum|arguments|eval)$/.test(
@@ -453,8 +833,14 @@ export function desktop(llm, config) {
         )
       )
         return '请使用有效的 JavaScript 函数名。'
-      drafts.set(session, { fn: m[1], task: m[2], cases: [] })
-      return '已创建独立 JS 函数草稿 ' + m[1] + '，请添加验收用例，例如 /weave case [2,3] => 5'
+      const asyncMode = /^task\s+async:/.test(input)
+      drafts.set(session, { fn: m[1], task: m[2], cases: [], async: asyncMode })
+      return (
+        '已创建独立 JS 函数草稿 ' +
+        (asyncMode ? '[异步] ' : '') +
+        m[1] +
+        '，请添加验收用例，例如 /weave case [2,3] => 5'
+      )
     }
     const draft = drafts.get(session)
     if (cmd === 'case') {
@@ -472,10 +858,16 @@ export function desktop(llm, config) {
       [
         'run',
         'preview',
+        'map',
         'recover',
         'build',
         'do',
         'ask',
+        'web',
+        'web-import',
+        'web-test',
+        'web-retry',
+        'web-edit',
         'choose',
         'feedback',
         'extend',
@@ -490,7 +882,62 @@ export function desktop(llm, config) {
       ].includes(cmd)
     ) {
       if (j && !j.closed && !j.done) return '当前会话已有任务，请先 /weave status'
-      let workspace, feedback
+      let workspace, feedback, retryTargets
+      if (cmd === 'web-retry') {
+        if (args.length !== 1 || !/^[a-f0-9]{8}$/i.test(args[0]))
+          return '请用 ' + prefix() + ' 重试 运行编号前八位'
+        const key = args[0].toLowerCase()
+        try {
+          const ids = (await readdir(root, { withFileTypes: true })).filter(
+            (d) => d.isDirectory() && uuid.test(d.name) && d.name.startsWith(key)
+          )
+          if (ids.length !== 1) return '没有找到唯一的运行记录。'
+          const previous = JSON.parse(await local(join(root, ids[0].name, 'report.json'), 1000000))
+          if (previous.id !== ids[0].name || !retryableWebPlan(previous))
+            return '仅支持重试在规划阶段被阻止的新建网页任务。'
+          const menu = await catalog(llm)
+          retryTargets = sequence.map((stage) => {
+            const old = previous.spec.routes[stage]
+            return menu.find(
+              (t) =>
+                old.platform === t.platform &&
+                old.provider === t.provider &&
+                old.model === t.model &&
+                old.binding === t.binding
+            )
+          })
+          if (retryTargets.some((t) => !t)) return '原模型已不可用。请重新选模型并新建任务。'
+          if (jobs.get(session) !== j) return '当前任务已变化，请查看进度。'
+          workspace = { web: true, task: previous.spec.task }
+        } catch {
+          return '无法读取原任务或模型目录，请新建任务。'
+        }
+      }
+      if (cmd === 'web-test') {
+        if (!/^[a-f0-9]{8}$/.test(args[0])) return '用 /weave web-test 八位编号 或 /weave 复测'
+        workspace = { web: true, webTest: true, parent: args[0], assertion: args.slice(1).join(' ') }
+      }
+      if (cmd === 'map') {
+        if (!folder) return '请先 /weave 打开工程 目录'
+        const page = /^#[1-9]\d{0,3}$/.test(args.at(-1)) ? Number(args.pop().slice(1)) : 1
+        const filter = args.join(' ')
+        if (filter.length > 100) return '查找关键词不超过 100 字。'
+        workspace = { root: folder.root, listed: folder.files, limited: folder.limited, filter, page }
+      }
+      if (cmd === 'web-import') {
+        if (!webRoots.has(session)) return '请先 /weave 打开网页 本机绝对目录'
+        workspace = { web: true, importRoot: webRoots.get(session), task: input.slice(10).trim() }
+      }
+      if (cmd === 'web') {
+        const task = input.slice(3).trim()
+        if (!task || task.length > 4000) return '用 /weave web 输入 1 到 4000 字的网页需求。'
+        workspace = { web: true, task }
+      }
+      if (cmd === 'web-edit') {
+        const match = input.match(/^web-edit\s+([a-f0-9]{8})\s+([\s\S]+)$/)
+        if (!match) return '示例 /weave web-edit 运行编号前八位 修改意见'
+        workspace = { web: true, parent: match[1], task: match[2] }
+      }
       if (cmd === 'ask' || cmd === 'choose') {
         const folder = folders.get(session)
         if (!folder) return '请先 /weave open 工程绝对路径'
@@ -555,8 +1002,10 @@ export function desktop(llm, config) {
       }
       if (
         workspace &&
+        cmd !== 'map' &&
         !workspace.review &&
         !workspace.redo &&
+        !workspace.web &&
         (!workspace.task || workspace.task.length > 3000)
       )
         return '请输入 1 到 3000 字的需求。'
@@ -576,11 +1025,13 @@ export function desktop(llm, config) {
       if (cmd === 'run' && !builtin.includes(project) && !/^local-[\w-]+$/.test(project)) return help
       if (cmd === 'recover' && !/^[0-9a-f]{8}$/.test(project)) return '请输入运行编号的前 8 位。'
       const indices = workspace ? [] : cmd === 'run' ? args.slice(1) : args
-      const targets = ['recover', 'apply', 'verify', 'test', 'recent', 'reopen'].includes(cmd)
-        ? []
-        : indices.length
-          ? choose(menu, indices)
-          : selections.get(session)
+      const targets =
+        retryTargets ??
+        (['recover', 'apply', 'verify', 'test', 'recent', 'reopen', 'map', 'web-test'].includes(cmd)
+          ? []
+          : indices.length
+            ? choose(menu, indices)
+            : selections.get(session))
       if (!targets || targets.some((t) => !t) || ![0, 1, 4].includes(indices.length))
         return '请先用 /weave models 查看编号，用 /weave use 1 选择模型。'
       const code = randomUUID().slice(0, 8)
@@ -613,6 +1064,7 @@ export function desktop(llm, config) {
         child.on('close', () => {
           clearTimeout(timer)
           job.closed = true
+          notify(job)
           job.abort.abort()
           if (!job.done && !job.failure)
             job.failure = job.cancelled
@@ -624,6 +1076,45 @@ export function desktop(llm, config) {
           if (job.done !== 'reopen') resolve(job.failure ?? '已结束')
         })
         child.on('message', async (m) => {
+          if (m.type === 'web-tested') {
+            job.done = 'web-tested'
+            job.web = true
+            job.receipt = [
+              '网页复测 ' + m.parent + ' · Edge · ' + score(m.result) + ' · 未调用模型',
+              '操作 ' + m.actions.join(' → '),
+              ...m.result.failures.map((f) => '未通过 · ' + clean(f)),
+              '本次复测不改变原验收记录。'
+            ].join('\n')
+            resolve(job.receipt)
+            return
+          }
+          if (m.type === 'map') {
+            job.done = 'map'
+            job.receipt = [
+              '本机工程地图 · 匹配 ' + m.total + ' 个模块 · 未调用模型',
+              m.partial || m.limited || m.skipped
+                ? '仅展示已扫描部分，跳过 ' + m.skipped + ' 个不可读模块。'
+                : '',
+              ...m.rows.map((r) =>
+                [
+                  r.number + '  ' + r.file,
+                  r.names.length ? '导出 ' + r.names.join('、') : '',
+                  r.imports.length ? '引用 ' + r.imports.join('、') : '',
+                  r.usedBy.length ? '被引用于 ' + r.usedBy.join('、') : '',
+                  r.unresolved ? '未解析 ' + r.unresolved : ''
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              ),
+              m.total > m.page * 12 ? '下一页 /weave 工程地图 ' + m.filter + ' #' + (m.page + 1) : '',
+              folder.pending ? '保留需求 /weave 选择 文件编号 auto' : '用 /weave ask 文件路径和开发需求'
+            ]
+              .filter(Boolean)
+              .join('\n')
+            if (j) jobs.set(session, j)
+            resolve(job.receipt)
+            return
+          }
           if (m.type === 'recent') {
             job.done = 'recent'
             job.receipt = [
@@ -646,6 +1137,8 @@ export function desktop(llm, config) {
           if (m.type === 'reopen') {
             job.done = 'reopen'
             job.receipt = await dispatch(session, 'open ' + m.directory)
+            const reopened = folders.get(session)
+            if (reopened && reopened.root === m.directory) reopened.current = m.id.slice(0, 8)
             resolve(job.receipt)
             return
           }
@@ -754,6 +1247,9 @@ export function desktop(llm, config) {
               verification_error: '测试运行环境异常，无法判定，请核对依赖和运行时间限制。',
               patch_mismatch: '补丁与验收版本不一致，已停止。',
               source_changed: '源文件已变化，请重新打开工程并核对差异。',
+              web_input:
+                '不支持该网页。请选择 UTF-8 单页项目，仅引用同目录常规 JS 和 CSS 文件。请检查文件链接、大小和名称。',
+              web_assertion: '验收格式示例：验收：click:#go => #state = 完成',
               redo_unavailable: '仅能重做已收到完整响应且编辑格式校验失败的工程任务。请核对旧任务状态。',
               review_unavailable:
                 '仅支持复测已通过但审查中断的已有工程。审查明确拒绝时请用 feedback 修改。',
@@ -763,8 +1259,8 @@ export function desktop(llm, config) {
               no_regression: '没有可复现的功能回归，未调用模型。',
               not_applied: '模块缺失或仍是原版，请先用 /weave verify 核对应用情况。',
               scope_size: '所选源码过长，请缩小范围。',
-              unknown_import: '依赖不在文件清单内。请核对扩展名、目录和导入路径，或去掉 auto 手动选择。',
-              external_import: '发现非相对导入，自动补全只支持带扩展名的本地 ES 模块。',
+              unknown_import: '本地依赖缺失或存在同名候选。用 /weave 工程地图 核对文件和目录入口。',
+              external_import: '仅支持相对导入的本地 ES 模块，无法加载外部包。',
               case_limit: '历史用例数已达上限。',
               task_length: '累计需求过长，请重新开始任务。',
               not_ready: '仅支持已通过或需人工检查且有验收版本的任务。',
@@ -781,6 +1277,8 @@ export function desktop(llm, config) {
           }
           if (m.type === 'preview') {
             job.preview = true
+            job.web = !!m.web
+            job.directory = m.directory
             job.redo = cmd === 'redo' || cmd === 'fix'
             if (cmd === 'review') {
               job.reviewOnly = true
@@ -798,7 +1296,7 @@ export function desktop(llm, config) {
                   '最多 1 次模型请求，输出 Token 请求上限 ' +
                     caps[3] +
                     '，可能计费。核对原请求状态后再确认。',
-                  '5 分钟内确认 /weave start ' + code + ' 或 /weave cancel ' + code
+                  startHint(code)
                 ].join('\n')
               )
               return
@@ -813,8 +1311,25 @@ export function desktop(llm, config) {
                     (job.redo
                       ? ' 项验收，复用已批准计划，重新审批后编程。'
                       : ' 项验收，规划后请审核新增用例')
-                  : '工程 ' + project + ' · ' + m.count + ' 项验收',
+                  : m.web
+                    ? '新建独立网页作品 · Edge 检查页面、异常、手机宽度和交互。不会覆盖原工程。'
+                    : '工程 ' + project + ' · ' + m.count + ' 项验收',
                 ...(m.parent ? ['沿用上一版 ' + m.parent.slice(0, 8)] : []),
+                ...(retryTargets
+                  ? ['重新规划 ' + args[0] + ' · 沿用原模型，使用本会话输出上限。原记录保留。']
+                  : []),
+                ...(m.webEditMode
+                  ? [
+                      '网页编辑 · ' +
+                        (m.webEditMode === 'edits' ? '局部替换，保留未改动内容' : '完整文件')
+                    ]
+                  : []),
+                ...(m.origin
+                  ? [
+                      '只读导入 ' + m.origin.root,
+                      '将发送 ' + m.origin.files.join('、') + ' · 摘要 ' + m.origin.digest.slice(0, 12)
+                    ]
+                  : []),
                 ...(m.regression
                   ? ['回归修复 · 使用当前磁盘版本，不恢复旧源码。', ...m.regression.map((s) => clean(s))]
                   : []),
@@ -849,20 +1364,35 @@ export function desktop(llm, config) {
                   m.maxCalls +
                   ' 个模型阶段，可能计费。' +
                   (job.redo ? '批准前不请求模型。' : '批准前仅规划。'),
-                '5 分钟内确认 /weave start ' + code + ' 或 /weave cancel ' + code
+                startHint(code)
               ].join('\n')
             )
-          } else if (m.type === 'started') job.id = m.id
-          else if (m.type === 'approval') {
+          } else if (m.type === 'started') {
+            job.id = m.id
+            if (retryTargets) selections.set(session, retryTargets)
+          } else if (m.type === 'approval') {
             job.steps = m.steps
             job.checks = m.checks
             job.locked = m.locked
             job.initial = m.checks?.length
             job.writable = m.writable
             job.waiting = true
+            notify(job)
             job.stage = '等待审批'
           } else if (m.type === 'done') {
             job.done = m.status
+            if (job.web && job.id && ['passed', 'needs_review'].includes(m.status))
+              sites.set(session, job.id.slice(0, 8))
+            if (!job.web && job.directory && ['passed', 'needs_review'].includes(m.status))
+              sites.delete(session)
+            notify(job)
+            if (
+              folder &&
+              folder.root === job.directory &&
+              job.id &&
+              ['passed', 'needs_review'].includes(m.status)
+            )
+              folder.current = job.id.slice(0, 8)
             job.waiting = false
           } else if (m.type === 'generate') {
             try {
@@ -910,16 +1440,24 @@ export function desktop(llm, config) {
             workspace,
             feedback,
             recover: cmd === 'recover',
-            delivery: ['apply', 'verify', 'test', 'recent', 'reopen'].includes(cmd) ? cmd : undefined,
+            delivery: ['apply', 'verify', 'test', 'recent', 'reopen', 'map'].includes(cmd)
+              ? cmd
+              : undefined,
             draft: cmd === 'preview' ? draft : undefined
           },
           () => {}
         )
       })
     }
-    if (!j) return cmd === 'status' ? query(root, 'latest') : '请在发起任务的原会话操作。'
+    if (!j && cmd === 'status' && sites.has(session)) return query(root, current)
+    if (!j)
+      return cmd === 'status'
+        ? current
+          ? query(root, current)
+          : '本会话暂时没有任务。用 /weave recent 查找历史版本。'
+        : '请在发起任务的原会话操作。'
     const id = j.id?.slice(0, 8) ?? j.code
-    if (['revise', 'expect', 'unexpect'].includes(cmd)) {
+    if (['revise', 'expect', 'unexpect', 'returns'].includes(cmd)) {
       if (!j.waiting || j.closed || !j.checks || args[0] !== id)
         return '请在等待批准时使用当前工程运行编号。'
       if (cmd === 'unexpect') {
@@ -932,15 +1470,31 @@ export function desktop(llm, config) {
       if (!adding && (!Number.isInteger(i) || !j.checks[i] || i < j.locked))
         return '只能修改本轮新增用例。'
       if (j.redo) return '重做沿用原验收，不允许更改。'
+      if (cmd === 'returns') {
+        if (args.length !== 3 || !['sync', 'async'].includes(args[2]))
+          return '请用 /weave 异步 编号 用例序号 或 /weave 同步 编号 用例序号'
+        const target = j.checks[i]
+        const matches = (c) => c.file === target.file && c.fn === target.fn
+        const mode = args[2] === 'async'
+        if (j.checks.slice(0, j.locked).some((c) => matches(c) && !!c.async !== mode))
+          return '该函数已有锁定的返回类型。'
+        j.checks = j.checks.map((c, k) => (k >= j.locked && matches(c) ? { ...c, async: mode } : c))
+        return '已更新该函数本轮所有用例。\n' + (await dispatch(session, 'status'))
+      }
       if (adding && (i >= 50 || i - j.locked >= 10)) return '本轮最多新增 10 项，累计最多 50 项。'
       try {
         const data = adding
           ? input.trim().replace(/^expect\s+\S+\s+\S+\s+\S+\s*/, '')
           : input.trim().replace(/^revise\s+\S+\s+\S+\s*/, '')
         if (adding && !j.writable.includes(args[1])) return '请选择可写文件 ' + j.writable.join('、')
-        if (adding && !/^[a-zA-Z_$][\w$]{0,63}$/.test(args[2] ?? '')) throw Error()
+        if (adding && !/^(?:async:)?[a-zA-Z_$][\w$]{0,63}$/.test(args[2] ?? '')) throw Error()
         const original = adding
-          ? { name: '手动 ' + id + '-' + (i + 1), file: args[1], fn: args[2] }
+          ? {
+              name: '手动 ' + id + '-' + (i + 1),
+              file: args[1],
+              fn: args[2].replace(/^async:/, ''),
+              ...(args[2].startsWith('async:') ? { async: true } : {})
+            }
           : j.checks[i]
         const next = { ...original, ...parseExample(data) }
         if (JSON.stringify(next).length > 8000) throw Error()
@@ -968,7 +1522,9 @@ export function desktop(llm, config) {
       }
     }
     if (cmd === 'status') {
-      if (j.clarified || ['recent', 'reopen'].includes(j.done)) return j.receipt
+      if (j.preview && !j.started && !j.closed && !j.cancelled)
+        return '等待启动。核对上方预览后，' + startHint(j.code)
+      if (j.clarified || ['recent', 'reopen', 'map', 'web-tested'].includes(j.done)) return j.receipt
       if (j.receipt) return '上次操作结果\n' + j.receipt + '\n重新核对 /weave verify ' + id
       if (j.digest && !j.done) return j.failure ?? (j.writing ? '写入中，请勿重复操作。' : j.prompt)
       const lines = [j.failure, j.id ? await query(root, j.id) : '预览 ' + id]
@@ -982,6 +1538,7 @@ export function desktop(llm, config) {
             ? ['已锁定原验收条件。']
             : [
                 '更正新增用例 /weave revise ' + id + ' 序号 [2,3] => 5',
+                '切换该函数返回类型 /weave 异步 ' + id + ' 序号 或 /weave 同步 ' + id + ' 序号',
                 '补充 /weave expect ' +
                   id +
                   ' 文件路径 函数名 [2,3] => 5 · 撤销最后一项手动用例 /weave unexpect ' +
@@ -996,6 +1553,7 @@ export function desktop(llm, config) {
               ' · ' +
               c.file +
               ' / ' +
+              (c.async ? '[异步] ' : '') +
               c.fn +
               ' ' +
               JSON.stringify(c.args) +
@@ -1004,8 +1562,10 @@ export function desktop(llm, config) {
           )
         )
       if (j.waiting && !j.closed)
-        lines.push('请在计划生成后 15 分钟内批准 /weave approve ' + id + ' 或拒绝 /weave reject ' + id)
-      else if (!j.closed && !j.done) lines.push('取消 /weave cancel ' + id)
+        lines.push(
+          '15 分钟内发送 ' + prefix() + ' 批准 或 ' + prefix() + ' 拒绝（审批编号 ' + id + '，可省略）'
+        )
+      else if (!j.closed && !j.done) lines.push('取消任务 ' + prefix() + ' 取消')
       return lines.filter(Boolean).join('\n')
     }
     if (j.closed || j.done || j.cancelled || args.length !== 1 || args[0] !== id)
@@ -1028,11 +1588,7 @@ export function desktop(llm, config) {
       clearTimeout(j.timer)
       j.stage = j.reviewOnly ? '本地复测' : '规划'
       j.child.send({ type: 'answer', value: true }, () => {})
-      return j.reviewOnly
-        ? '已提交复测和审查。用 /weave status 查看结果。'
-        : j.redo
-          ? '正在恢复原计划。用 /weave status 核对并审批。'
-          : '已提交规划。用 /weave status 查看计划并审批。'
+      return nextUpdate(session, j)
     }
     if (j.waiting && ['approve', 'reject'].includes(cmd)) {
       j.waiting = false
@@ -1040,7 +1596,7 @@ export function desktop(llm, config) {
       j.stage = j.approved ? '编程' : '拒绝中'
       const value = j.approved && j.checks ? { cases: j.checks.slice(j.locked) } : j.approved
       j.child.send({ type: 'answer', value }, () => {})
-      return j.approved ? '已批准。用 /weave status 查看进度。' : '已拒绝，不进入编程。'
+      return j.approved ? nextUpdate(session, j) : '已拒绝，不进入编程。'
     }
     return '当前阶段不支持此操作，请 /weave status'
   }
@@ -1051,7 +1607,7 @@ export function desktop(llm, config) {
 }
 
 export const name = 'agentweave-readonly'
-export const inject = ['commands', 'llm']
+export const inject = ['commands', 'llm', 'workingDirectory']
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
 const states = {
   passed: '通过',
@@ -1077,7 +1633,7 @@ const stages = {
   restore: '恢复候选'
 }
 const help =
-  'AgentWeave · DSH 模型协作\n/weave models  当前供应商与模型编号\n/weave use 1 2 3 1  设置本会话模型（也可只填一个）\n/weave stage 审查 2  单独更换一个阶段\n/weave limits  设置输出上限和返工开关\n/weave mode edits  启用局部替换，full 恢复完整文件\n/weave preset  列出本机模板或保存和加载分工\n/weave recent  最近工程任务\n/weave reopen 编号  重新打开任务所在目录\n/weave open 本机绝对目录  列出 JS 或 TS 文件\n/weave ask 自然语言需求  本机匹配模块和只读依赖\n/weave choose 1 auto  保留需求重新选范围\n/weave files 关键词  搜索已打开工程的文件\n/weave do 1 +src/new.js auto -- 需求  一步预览\n/weave scope 1 @2 +src/new.js  可改、只读、新建\n/weave build 需求  设计计划与验收\n/weave feedback 运行编号前八位 修改意见  继承候选与测试\n/weave extend 编号 +src/new.js -- 修改意见  扩大范围\n/weave history 编号  追溯本次及上游版本\n/weave delta 编号  查看本轮相对上一版的差异\n/weave diff 编号  显示验收补丁\n/weave verify 编号  只读核对原工程与候选\n/weave test 编号  对当前磁盘重跑验收，不调用模型\n/weave fix 编号  基于磁盘版本预览回归修复\n/weave apply 编号  复测后另行确认写入\n/weave task add 返回两个整数之和  创建自定义 JS 函数\n/weave case [2,3] => 5  添加测试，可重复\n/weave preview  预览自定义任务\n/weave projects  列出内置和登记工程\n/weave code 编号  显示通过验收的自定义函数\n/weave redo 编号  编辑响应无效时恢复原计划\n/weave review 编号  复测后仅重试中断的审查\n/weave recover 编号  仅复测恢复已审查补丁\n/weave run checkout 1 2 3 1  预览规划、编程、返工、审查分工（可只填一个编号）\n可选 checkout、inventory、budget、invoice、cross-platform\n/weave start 确认码  提交规划，可能计费\n/weave status  查看进度和计划\n/weave expect 编号 文件 函数 [2,3] => 5  补充用例\n/weave approve 编号  批准后编程\n/weave reject 编号  拒绝计划\n/weave cancel 编号  取消\n只读查询 /weave list、/weave latest、/weave failed、/weave 运行编号\n网页 http://127.0.0.1:4173/'
+  'AgentWeave · DSH 模型协作 · /aw 和 /weave 通用\n/weave 用当前模型 新建网页 需求  一句话预览\n/weave 当前模型  绑定当前 DSH 模型到四阶段\n/weave 当前配置  对照会话模型与分工\n/weave 当前工程 或 当前网页  选择 DSH 本机目录\n/weave 复测  在 Edge 重新检查当前网页，可追加 click:#go => #state = 完成\n/weave 工程地图  导出和引用关系\n/weave 查找 关键词  本地模块搜索\n/weave 打开网页 目录  只读导入本地单页\n/weave 打开作品 编号  续改已有版本\n/weave 保存 名称 · /weave 加载 名称  恢复工程或网页和模型\n/weave 退出网页  结束网页续改\n/weave web 需求  新建离线网页或小游戏\n/weave 试玩  查看当前作品路径\n/weave web-edit 编号 修改意见  续改历史作品\n/weave models  当前供应商与模型编号\n/weave use 1 2 3 1  设置本会话模型（也可只填一个）\n/weave stage 审查 2  单独更换一个阶段\n/weave limits  设置输出上限和返工开关\n/weave mode edits  启用局部替换，full 恢复完整文件\n/weave preset  列出本机模板或保存和加载分工\n/weave recent  最近工程任务\n/weave reopen 编号  重新打开任务所在目录\n/weave open 本机绝对目录  列出 JS 或 TS 文件\n/weave ask 自然语言需求  本机匹配模块和只读依赖\n/weave choose 1 auto  保留需求重新选范围\n/weave files 关键词  搜索已打开工程的文件\n/weave do 1 +src/new.js auto -- 需求  一步预览\n/weave scope 1 @2 +src/new.js  可改、只读、新建\n/weave build 需求  设计计划与验收\n/weave feedback 运行编号前八位 修改意见  继承候选与测试\n/weave extend 编号 +src/new.js -- 修改意见  扩大范围\n/weave history 编号  追溯本次及上游版本\n/weave delta 编号  查看本轮相对上一版的差异\n/weave diff 编号  显示验收补丁\n/weave verify 编号  只读核对原工程与候选\n/weave test 编号  对当前磁盘重跑验收，不调用模型\n/weave fix 编号  基于磁盘版本预览回归修复\n/weave apply 编号  复测后另行确认写入\n/weave task add 返回两个整数之和  创建自定义 JS 函数\n/weave case [2,3] => 5  添加测试，可重复\n/weave preview  预览自定义任务\n/weave projects  列出内置和登记工程\n/weave code 编号  显示通过验收的自定义函数\n/weave redo 编号  编辑响应无效时恢复原计划\n/weave review 编号  复测后仅重试中断的审查\n/weave recover 编号  仅复测恢复已审查补丁\n/weave run checkout 1 2 3 1  预览规划、编程、返工、审查分工（可只填一个编号）\n可选 checkout、inventory、budget、invoice、cross-platform\n/weave 开始 或 /weave 启动  提交规划，可能计费\n/weave 重试 八位编号  重新预览规划被阻止的新网页\n/weave 进度  查看进度和计划\n/weave expect 编号 文件 函数 [2,3] => 5  补充用例\n/weave 批准  批准后编程\n/weave 拒绝  拒绝计划\n/weave 取消  取消\n只读查询 /weave list、/weave latest、/weave failed、/weave 运行编号\n网页 http://127.0.0.1:4173/'
 const clean = (s, limit = 180) =>
   String(s ?? '')
     .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069<>]/g, ' ')
@@ -1113,12 +1669,30 @@ const reasons = {
   threw: '函数执行异常',
   timeout: '执行超时',
   mutated_input: '修改了输入参数',
+  expected_promise: '要求返回 Promise，实际为同步结果',
+  pending_promise: 'Promise 未完成，无法等待计时器或外部事件',
+  rejected_promise: 'Promise 被拒绝或异步任务异常',
+  async_limit: '异步任务超过 128 个微任务',
   invalid_result: '返回值不是有效 JSON',
   not_callable: '导出项不是函数',
   result_size: '返回值过大',
   mismatch: '返回值不符合预期',
   input: '参数解析失败',
   typecheck: '未执行'
+}
+function retryableWebPlan(r) {
+  return (
+    r.project === 'web-app' &&
+    !r.origin &&
+    !r.parent &&
+    r.status === 'blocked' &&
+    r.events?.length === 1 &&
+    r.events[0]?.stage === 'plan' &&
+    ['invalid_checks', 'invalid_plan', 'malformed_output'].includes(r.events[0].errorCode) &&
+    typeof r.spec?.task === 'string' &&
+    !!r.spec.task.trim() &&
+    r.spec.task.length <= 4000
+  )
 }
 async function details(root, r) {
   const lines = [summary(r), new Date(r.started).toLocaleString('zh-CN')]
@@ -1140,7 +1714,12 @@ async function details(root, r) {
   if (r.status === 'passed' && r.feedbackSha256)
     lines.push('仅看本轮续改（差异写入会话） /weave delta ' + r.id.slice(0, 8))
   if (['passed', 'needs_review'].includes(r.status))
-    lines.push('继续修改 /weave feedback ' + r.id.slice(0, 8) + ' 修改意见')
+    lines.push(
+      '继续修改 /weave ' +
+        (r.project === 'web-app' ? 'web-edit ' : 'feedback ') +
+        r.id.slice(0, 8) +
+        ' 修改意见'
+    )
   if (
     r.contractSha256 &&
     ['blocked', 'cancelled', 'reconcile'].includes(r.status) &&
@@ -1207,14 +1786,44 @@ async function details(root, r) {
   if (r.recoveredAt) lines.push('已通过本地复测恢复交付。')
   const review = r.events.findLast((e) => e.stage === 'review')
   if (review?.reason) lines.push('模型审查意见 · ' + clean(review.reason, 300))
-  if (r.status === 'needs_review') {
+  if (r.status === 'needs_review' && r.project !== 'web-app') {
     lines.push(
       previous.length
         ? '已用完允许的返工次数，未进入最终审查。请在网页时间线比较编程和返工快照。'
         : '审查未通过，请在网页时间线查看审查意见。'
     )
   }
-  if (r.status === 'passed' && r.patchSha256) {
+  if (r.project === 'web-app') {
+    if (r.events[0]?.errorCode === 'invalid_checks')
+      lines.push(
+        '规划模型给出的浏览器操作格式不受支持，尚未编程。可在需求末尾指定验收，例如「；验收：click:#go => #state = 完成」。'
+      )
+    if (retryableWebPlan(r)) lines.push('按原需求和模型重新预览 /weave 重试 ' + r.id.slice(0, 8))
+    if (r.status === 'blocked' && r.parent && r.spec?.editMode === 'edits')
+      lines.push(
+        '局部修改未完成，上一版未覆盖。可用 /weave mode full 后重新发起 /weave web-edit ' +
+          r.parent.slice(0, 8) +
+          ' 修改要求。'
+      )
+    if (r.status === 'needs_review')
+      lines.push('浏览器验收或审查未通过，未发布试玩文件。可以继续提出修改意见。')
+    if (r.status === 'verification_error')
+      lines.push('Edge 验收未完成，请检查本机 Edge 是否可正常启动。')
+    if (r.status === 'passed') {
+      const path = join(root, r.id, 'site', 'index.html')
+      try {
+        if (
+          createHash('sha256')
+            .update(await local(path, 2000000))
+            .digest('hex') !== r.events.findLast((e) => e.report)?.report.version
+        )
+          throw Error()
+        lines.push('浏览器冒烟测试通过，打开试玩：\n' + path, '源码同目录 · 可用 /weave 继续 修改意见')
+      } catch {
+        lines.push('作品缺失或摘要不符。')
+      }
+    }
+  } else if (r.status === 'passed' && r.patchSha256) {
     try {
       const patch = await local(join(root, r.id, 'changes.patch'), 2_000_000)
       if (createHash('sha256').update(patch).digest('hex') !== r.patchSha256) throw Error()
@@ -1288,7 +1897,7 @@ export async function query(root, input = '') {
   const arg = code?.[1] ?? diff?.[1] ?? lineage?.[1] ?? (input.trim().toLowerCase() || 'list')
   if (arg === 'help') return help
   const byId = /^[a-f0-9]{6,32}$/.test(arg) || uuid.test(arg)
-  if (!byId && !['list', 'latest', 'failed'].includes(arg)) return help
+  if (!byId && !['list', 'latest', 'failed', 'sites'].includes(arg)) return help
   if (!(await lstat(root)).isDirectory()) throw Error('missing')
   const ids = (await readdir(root, { withFileTypes: true }))
     .filter(
@@ -1303,12 +1912,18 @@ export async function query(root, input = '') {
       const r = JSON.parse(await local(join(root, id, 'report.json'), 1_000_000))
       if (r.id !== id || !r.project || !Array.isArray(r.events) || !Number.isFinite(r.started)) continue
       if (arg === 'failed' && (!r.ended || r.status === 'passed' || r.status === 'cancelled')) continue
-      runs.push(r)
+      if (arg !== 'sites' || r.project === 'web-app') runs.push(r)
     } catch {
       /* Incomplete or unreadable reports are not results. */
     }
   }
   runs.sort((a, b) => b.started - a.started)
+  if (arg === 'sites')
+    return [
+      '最近网页作品 · /weave web 新需求',
+      ...runs.slice(0, 10).map((r) => summary(r) + ' · ' + new Date(r.started).toLocaleString('zh-CN')),
+      '/weave 编号 查看详情 · /weave web-edit 编号 修改意见'
+    ].join('\n')
   if (!runs.length) return '未找到匹配的工程验收报告。请用 /weave list 查看工程记录。'
   if (lineage) return history(root, runs[0])
   if (diff) {
@@ -1364,22 +1979,40 @@ export async function query(root, input = '') {
   ].join('\n')
 }
 export function apply(ctx, config) {
-  const dispatch = desktop(ctx.llm, config)
+  let shortcut = false
+  const dispatch = desktop(ctx.llm, {
+    ...config,
+    shortcut: () => shortcut,
+    currentDirectory(session) {
+      if (!session || !ctx.workingDirectory || ctx.workingDirectory.host(session)) return
+      return ctx.workingDirectory.get(session)
+    }
+  })
   ctx.on?.('dispose', dispatch.close)
-  ctx.commands.register({
-    definitionId: 'agentweave-readonly/weave',
-    name: 'weave',
+  const definition = {
     description: 'AgentWeave · 使用 DSH 模型开发、审批与验收',
     input: {
-      hint: 'models | use | open | scope | build | status | approve | diff | apply | feedback | preset | help'
+      hint: '当前模型 | 当前工程 | 当前网页 | web 新建需求 | 进度 | 试玩'
     },
     recordInput: false,
     async handler({ rawInput, agent }) {
       try {
-        return { kind: 'success', text: await dispatch(agent?.session?.id, rawInput) }
+        return { kind: 'success', text: await dispatch(agent?.session?.id, rawInput, agent) }
       } catch {
         return { kind: 'error', text: '无法读取 AgentWeave 运行目录或记录，请核对插件配置。' }
       }
     }
-  })
+  }
+  // Never take over an existing shortcut from another plugin.
+  if (ctx.commands.find) {
+    try {
+      if (!ctx.commands.find({}, 'aw')) {
+        ctx.commands.register({ ...definition, name: 'aw', definitionId: 'agentweave-readonly/aw' })
+        shortcut = true
+      }
+    } catch {
+      /* The full command is always available. */
+    }
+  }
+  ctx.commands.register({ ...definition, name: 'weave', definitionId: 'agentweave-readonly/weave' })
 }

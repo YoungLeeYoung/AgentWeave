@@ -6,7 +6,14 @@ import { execFile } from 'node:child_process'
 import type { Stage, Spec, Report } from './core.ts'
 
 export type Files = Record<string, string>
-export type Case = { name: string; file: string; fn: string; args: unknown[]; expected: unknown }
+export type Case = {
+  name: string
+  file: string
+  fn: string
+  args: unknown[]
+  expected: unknown
+  async?: boolean
+}
 export type Project = {
   spec: Spec
   root: string
@@ -78,6 +85,7 @@ export function validateProject(config: any, dir: string, allowPending = false):
       typeof c.fn !== 'string' ||
       !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(c.fn) ||
       !Array.isArray(c.args) ||
+      (Object.hasOwn(c, 'async') && typeof c.async !== 'boolean') ||
       !Object.hasOwn(c, 'expected') ||
       JSON.stringify(c).length > 8000
     )
@@ -104,7 +112,14 @@ export function planChecks(p: Project, proposal: unknown) {
       )
     )
       throw Error('duplicate_case')
-    checks.push({ name, file, fn, args, expected })
+    checks.push({
+      name,
+      file,
+      fn,
+      args,
+      expected,
+      ...(Object.hasOwn(c, 'async') ? { async: c.async } : {})
+    })
   }
   return validateProject({ ...p, checks }, p.root).checks
 }
@@ -251,11 +266,18 @@ export async function checkModules(
   const version = hashFiles(candidate)
   signal.throwIfAborted()
   const worker = fileURLToPath(new URL('./project-check.mjs', import.meta.url))
+  const resolver = fileURLToPath(new URL('./module-path.mjs', import.meta.url))
   const modules = fileURLToPath(new URL('../node_modules', import.meta.url))
   const output = await new Promise<string>((accept, reject) => {
     const child = execFile(
       process.execPath,
-      ['--permission', '--allow-fs-read=' + modules, '--max-old-space-size=256', worker],
+      [
+        '--permission',
+        '--allow-fs-read=' + modules,
+        '--allow-fs-read=' + resolver,
+        '--max-old-space-size=256',
+        worker
+      ],
       { windowsHide: true, env: {}, signal, timeout: 12000, maxBuffer: 64000, encoding: 'utf8' },
       (error, stdout) => (error ? reject(Error('verification_error')) : accept(stdout))
     )

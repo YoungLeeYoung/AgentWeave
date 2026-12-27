@@ -1,9 +1,11 @@
 import { getQuickJS } from 'quickjs-emscripten'
 import { isDeepStrictEqual } from 'node:util'
+import { localModule } from './module-path.mjs'
 let raw = ''
 process.stdin.setEncoding('utf8')
 for await (const part of process.stdin) raw += part
 const { files, checks } = JSON.parse(raw)
+const visible = new Set(Object.keys(files))
 const diagnostics = Object.keys(files).some((f) => f.endsWith('.ts')) ? await typecheck(files) : []
 const wasm = await getQuickJS()
 function evaluate(c) {
@@ -18,8 +20,9 @@ function evaluate(c) {
     return interrupted
   })
   let phase = 'input'
-  runtime.setModuleLoader((name) =>
-    Object.hasOwn(files, name) ? files[name] : { error: new Error('denied') }
+  runtime.setModuleLoader(
+    (name) => (Object.hasOwn(files, name) ? files[name] : { error: new Error('denied') }),
+    (from, specifier) => localModule(from, specifier, visible) ?? { error: new Error('denied') }
   )
   const handles = []
   function keep(handle) {
@@ -57,7 +60,25 @@ function evaluate(c) {
     const fn = keep(vm.getProp(namespace, 'checked'))
     if (vm.typeof(fn) !== 'function') return 'not_callable'
     phase = 'threw'
-    const actual = unwrap(vm.callFunction(fn, vm.undefined, ...args))
+    let actual = unwrap(vm.callFunction(fn, vm.undefined, ...args))
+    if (c.async === true) {
+      // Only drain guest microtasks. Never bridge a thenable to a host Promise.
+      phase = 'async_limit'
+      const drained = runtime.executePendingJobs(128)
+      if (drained.error) {
+        drained.error.dispose()
+        return interrupted ? 'timeout' : 'rejected_promise'
+      }
+      if (runtime.hasPendingJob()) return phase
+      const state = vm.getPromiseState(actual)
+      if (state.type === 'pending') return 'pending_promise'
+      if (state.type === 'rejected') {
+        state.error.dispose()
+        return 'rejected_promise'
+      }
+      if (state.notAPromise) return 'expected_promise'
+      actual = keep(state.value)
+    }
     phase = 'mutated_input'
     for (const [i, arg] of args.entries()) {
       const after = unwrap(vm.callFunction(stringify, vm.undefined, arg))

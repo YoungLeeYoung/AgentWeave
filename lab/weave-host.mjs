@@ -12,7 +12,9 @@ export function apply(ctx) {
     if (!def) return
     clearInterval(timer)
     try {
-      await testFlow(def)
+      const shortcut = ctx.commands.find({}, 'aw')
+      assert.ok(shortcut)
+      await testFlow(def, shortcut)
       console.log('WEAVE_COMMAND_success')
       process.exit(0)
     } catch (e) {
@@ -21,7 +23,7 @@ export function apply(ctx) {
     }
   }, 200)
 }
-async function testFlow(def) {
+async function testFlow(def, shortcut) {
   const seen = []
   const inputs = [],
     urls = []
@@ -66,6 +68,26 @@ async function testFlow(def) {
     return (await def.handler({ rawInput, agent: { session: { id } } })).text
   }
   assert.match(await cmd('help'), /weave latest/)
+  const current = await shortcut.handler({
+    rawInput: ' 当前模型',
+    agent: {
+      session: { id: 'native' },
+      model: { current: () => ({ provider: 'sample', model: 'plan-demo' }) }
+    }
+  })
+  assert.match(current.text, /设置四个阶段/)
+  assert.match(await cmd('', 'native'), /sample \/ plan-demo/)
+  const quick = await shortcut.handler({
+    rawInput: ' 用当前模型 新建网页 做一个按钮',
+    agent: {
+      session: { id: 'native-quick' },
+      model: { current: () => ({ provider: 'sample', model: 'plan-demo' }) }
+    }
+  })
+  assert.match(quick.text, /新建独立网页作品/)
+  assert.match(quick.text, /审查 · sample \/ plan-demo/)
+  assert.equal(seen.length, 0)
+  await cmd('取消 ' + quick.text.match(/确认码 ([a-f0-9]{8})/)[1], 'native-quick')
   const menu = await cmd('models')
   const choices = ['plan-demo', 'build-demo', 'repair-demo', 'review-demo']
   const ids = choices.map(
@@ -77,10 +99,10 @@ async function testFlow(def) {
   )
   assert.ok(ids.every(Boolean), menu)
   const preview = await cmd('run checkout ' + ids.join(' '))
-  const key = preview.match(/weave start ([a-f0-9]{8})/)?.[1]
+  const key = preview.match(/确认码 ([a-f0-9]{8})/)?.[1]
   assert.ok(key, preview)
   assert.equal(seen.length, 0)
-  await cmd('start ' + key)
+  assert.match(await cmd('开始 ' + key), /审批编号/)
   async function until(pattern) {
     let text
     for (let i = 0; i < 90; i++) {
@@ -90,24 +112,26 @@ async function testFlow(def) {
     }
     throw Error(text)
   }
-  const approval = await until(/weave approve/)
-  const token = approval.match(/weave approve ([a-f0-9]{8})/)[1]
+  const approval = await until(/审批编号/)
+  const token = approval.match(/审批编号 ([a-f0-9]{8})/)[1]
   await cmd('approve ' + token, 'wrong-session')
   assert.deepEqual(seen, ['plan-demo'])
-  await cmd('approve ' + token)
+  assert.match(await cmd('批准 ' + token), /补丁摘要匹配/)
   const done = await until(/补丁摘要匹配/)
   assert.match(done, /8\/8/)
   assert.deepEqual(seen, choices)
   assert.match(await cmd('projects'), /local-test/)
   const cancelledPreview = await cmd('run local-test ' + ids[0])
   assert.match(cancelledPreview, /src\/pricing.js/)
-  const cancel = cancelledPreview.match(/weave cancel ([a-f0-9]{8})/)[1]
+  const cancel = cancelledPreview.match(/确认码 ([a-f0-9]{8})/)[1]
   assert.match(await cmd('cancel ' + cancel), /已提交取消/)
   await wait(350)
   assert.deepEqual(seen, choices)
   outputs.push(
     JSON.stringify({ steps: ['Add two integers'] }),
-    JSON.stringify({ 'src/index.js': 'export function add(a,b){return a+b}' }),
+    JSON.stringify({
+      'src/index.js': 'export async function add(a,b){return await Promise.resolve(a+b)}'
+    }),
     JSON.stringify({ accepted: true, reason: 'works' })
   )
   assert.match(await cmd('use ' + ids.join(' ')), /已选定/)
@@ -116,16 +140,16 @@ async function testFlow(def) {
   assert.match(await cmd('preset save daily'), /已保存/)
   assert.match(await cmd('stage 审查 ' + ids[0]), /审查 · .*plan-demo/)
   assert.match(await cmd('preset load daily'), /审查 · .*review-demo/)
-  await cmd('task add 返回两个整数之和')
+  assert.match(await cmd('task async:add 异步返回两个整数之和'), /异步/)
   await cmd('case [2,3] => 5')
   await cmd('case [-6,2] => -4')
   const preview2 = await cmd('preview')
   assert.match(preview2, /返回两个整数/)
-  await cmd('start ' + preview2.match(/weave start ([a-f0-9]{8})/)[1])
-  const approve2 = await until(/weave approve/)
-  await cmd('approve ' + approve2.match(/weave approve ([a-f0-9]{8})/)[1])
+  await cmd('start ' + preview2.match(/确认码 ([a-f0-9]{8})/)[1])
+  const approve2 = await until(/审批编号/)
+  await cmd('approve ' + approve2.match(/审批编号 ([a-f0-9]{8})/)[1])
   assert.match(await until(/补丁摘要匹配/), /2\/2/)
-  assert.match(await cmd('code ' + approve2.match(/weave approve ([a-f0-9]{8})/)[1]), /function add/)
+  assert.match(await cmd('code ' + approve2.match(/审批编号 ([a-f0-9]{8})/)[1]), /function add/)
   assert.deepEqual(seen, [...choices, choices[0], choices[1], choices[3]])
   assert.deepEqual(
     inputs.slice(4, 7).map((raw) => {
@@ -170,6 +194,11 @@ async function testFlow(def) {
   const files = await cmd('open ' + project)
   assert.match(files, /2  src\/calc.js/)
   assert.doesNotMatch(files, /\.env/)
+  const map = await cmd('工程地图')
+  assert.match(map, /src\/calc\.js · 导出 plusOne · 引用 3/)
+  assert.match(map, /src\/limit\.js · 导出 cap · 被引用于 2/)
+  assert.doesNotMatch(map, /UNSELECTED_CODE|NEVER_SEND_ME|x =>/)
+  assert.match(await cmd('查找 plusOne'), /匹配 1 个模块/)
   assert.match(await cmd('scope 2 @3 +src/bound.js'), /只读 src\/limit.js/)
   assert.match(await cmd('scope 2 +src/bound.js auto'), /自动补全/)
   async function execute(line, expectedChecks) {
@@ -179,20 +208,23 @@ async function testFlow(def) {
       assert.match(proposal, /增加只读 src\/rules.js/)
     }
     assert.match(proposal, /只读 src\/limit.js/)
-    const key = proposal.match(/weave start ([a-f0-9]{8})/)?.[1]
+    const key = proposal.match(/确认码 ([a-f0-9]{8})/)?.[1]
     assert.ok(key, proposal)
     await cmd('start ' + key)
-    const plan = await until(/weave approve/)
+    const plan = await until(/审批编号/)
     assert.match(plan, /基础翻倍/)
     assert.match(plan, /超过上界/)
-    let id = plan.match(/weave approve ([a-f0-9]{8})/)[1]
+    let id = plan.match(/审批编号 ([a-f0-9]{8})/)[1]
     if (plan.includes('低于零')) {
       assert.match(await cmd('revise ' + id + ' 1 [2] => 5'), /只能修改/)
+      assert.match(await cmd('异步 ' + id + ' 1'), /只能修改/)
       assert.match(plan, /沿用.*手动/)
       assert.match(await cmd('unexpect ' + id), /没有可撤销/)
     } else {
       assert.match(await cmd('revise ' + id + ' 1 [30] => 4'), /重复/)
       assert.match(await cmd('revise ' + id + ' 1 [2] => 4'), /已更正/)
+      assert.match(await cmd('异步 ' + id + ' 1'), /\[异步\] twice/)
+      assert.doesNotMatch(await cmd('同步 ' + id + ' 2'), /\[异步\] twice/)
       assert.match(await cmd('expect ' + id + ' src/limit.js plusOne [2] => 3'), /可写文件/)
       assert.match(await cmd('expect ' + id + ' src/calc.js twice [2] => 4'), /重复/)
       const example = 'expect ' + id + ' src/calc.js plusOne [2] => 3'
@@ -208,11 +240,11 @@ async function testFlow(def) {
       const count = seen.length
       const redo = await cmd('redo ' + id)
       assert.match(redo, /复用已批准计划/)
-      await cmd('start ' + redo.match(/weave start ([a-f0-9]{8})/)[1])
-      const restored = await until(/weave approve/)
+      await cmd('start ' + redo.match(/确认码 ([a-f0-9]{8})/)[1])
+      const restored = await until(/审批编号/)
       assert.match(restored, /锁定原验收/)
       assert.equal(seen.length, count)
-      id = restored.match(/weave approve ([a-f0-9]{8})/)[1]
+      id = restored.match(/审批编号 ([a-f0-9]{8})/)[1]
       await cmd('approve ' + id)
       const failed = await until(/weave review /)
       assert.match(failed, /invalid_review/)
@@ -220,7 +252,7 @@ async function testFlow(def) {
       const retry = await cmd('review ' + id)
       assert.match(retry, /最多 1 次模型请求/)
       const before = seen.length
-      await cmd('start ' + retry.match(/weave start ([a-f0-9]{8})/)[1])
+      await cmd('start ' + retry.match(/确认码 ([a-f0-9]{8})/)[1])
       await until(/补丁摘要匹配/)
       assert.deepEqual(seen.slice(before), ['review-demo'])
     }
@@ -235,13 +267,16 @@ async function testFlow(def) {
   assert.match(await cmd('choose 2', 'other-session'), /先 .*open/)
   const choice = await cmd('choose 2 auto')
   assert.match(choice, /增加一个新功能/)
-  await cmd('cancel ' + choice.match(/weave cancel ([a-f0-9]{8})/)[1])
+  await cmd('cancel ' + choice.match(/确认码 ([a-f0-9]{8})/)[1])
   await wait(300)
-  const inferred = await cmd('ask 保留 plusOne，新增 src/bound.js')
+  assert.match(await cmd('save 工程'), /已保存工作区/)
+  assert.match(await cmd('load 工程', 'returning'), /review-demo/)
+  const inferred = await cmd('保留 plusOne，新增 src/bound.js')
+  assert.match(await cmd('进度'), /等待启动/)
   assert.match(inferred, /导出名称/)
   assert.match(inferred, /只读 src\/limit.js/)
   assert.match(inferred, /新增 src\/bound.js/)
-  await cmd('cancel ' + inferred.match(/weave cancel ([a-f0-9]{8})/)[1])
+  await cmd('cancel ' + inferred.match(/确认码 ([a-f0-9]{8})/)[1])
   await wait(300)
   assert.equal(seen.length, 7)
   const first = await execute(
@@ -315,10 +350,10 @@ async function testFlow(def) {
   const fix = await cmd('fix ' + second.id)
   assert.match(fix, /回归修复 · 使用当前磁盘版本/)
   const count = seen.length
-  await cmd('start ' + fix.match(/weave start ([a-f0-9]{8})/)[1])
-  const plan = await until(/weave approve /)
+  await cmd('start ' + fix.match(/确认码 ([a-f0-9]{8})/)[1])
+  const plan = await until(/审批编号 /)
   assert.equal(seen.length, count)
-  const fixId = plan.match(/weave approve ([a-f0-9]{8})/)[1]
+  const fixId = plan.match(/审批编号 ([a-f0-9]{8})/)[1]
   await cmd('approve ' + fixId)
   const fixed = await until(/补丁摘要匹配/)
   assert.match(fixed, /5\/5/)
@@ -331,7 +366,47 @@ async function testFlow(def) {
   assert.doesNotMatch(recent, /laterFeature|UNSELECTED_CODE|NEVER_SEND_ME/)
   assert.match(await cmd('reopen ' + fixId, 'fresh'), /src\/bound.js/)
   assert.match(await cmd('files calc', 'fresh'), /src\/calc.js/)
+  assert.match(await cmd('差异', 'fresh'), /laterFeature/)
+  assert.match(await cmd('历史', 'fresh'), /上游版本/)
+  assert.match(await cmd('继续 再增加测试', 'returning'), /没有可继续/)
+  assert.match(await cmd('差异'), /laterFeature/)
+  const continuation = await cmd('继续 保留新功能，补充边界条件')
+  assert.ok(continuation.includes('沿用上一版 ' + fixId), continuation)
+  assert.match(continuation, /保留新功能，补充边界条件/)
+  assert.match(await cmd('取消 ' + continuation.match(/确认码 ([0-9a-f]{8})/)[1]), /已提交取消/)
+  await wait(300)
   assert.equal(seen.length, count + 2)
+  if (process.env.WEAVE_GAME) {
+    const read = (name) => readFileSync(join(process.env.WEAVE_GAME, name), 'utf8')
+    outputs.push(
+      JSON.stringify({ steps: ['制作星核棋盘'], actions: ['ArrowLeft', 'ArrowDown'] }),
+      JSON.stringify({ html: read('body.html'), css: read('style.css'), js: read('app.js') }),
+      JSON.stringify({ accepted: true, reason: 'game ok' })
+    )
+    assert.match(await cmd('打开网页 ' + process.env.WEAVE_GAME), /尚未发送源码/)
+    const preview = await cmd('保留数字合并小游戏的键盘操作；验收：ArrowLeft => #state = 第 1 步')
+    assert.match(preview, /只读导入/)
+    assert.match(preview, /新建独立网页作品/)
+    assert.match(preview, /\/aw 开始/)
+    assert.doesNotMatch(preview, /weave start/)
+    await cmd('开始')
+    const gamePlan = await until(/审批编号/)
+    const gameId = gamePlan.match(/审批编号 ([a-f0-9]{8})/)[1]
+    assert.match(gamePlan, /\/aw 批准/)
+    assert.match(await cmd('批准', 'empty-session'), /没有可操作/)
+    await cmd('批准')
+    await until(/index.html/)
+    assert.match(await cmd('试玩'), /5\/5/)
+    assert.match(await cmd('保存 游戏'), /已保存/)
+    assert.match(await cmd('加载 游戏', 'web-new'), /已打开作品/)
+    assert.match(await cmd('进度', 'web-new'), /5\/5/)
+    const resume = await cmd('修改按钮颜色', 'web-new')
+    assert.ok(resume.includes('沿用上一版 ' + gameId))
+    await cmd('取消 ' + resume.match(/确认码 ([a-f0-9]{8})/)[1], 'web-new')
+    await wait(300)
+    assert.ok((await cmd('作品', 'fresh')).includes(gameId))
+    assert.deepEqual(seen.slice(count + 2), ['plan-demo', 'build-demo', 'review-demo'])
+  }
   console.log('DSH model routing verified', seen)
   server.close()
 }

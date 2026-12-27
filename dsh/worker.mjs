@@ -13,6 +13,7 @@ import {
 } from '../src/feedback.ts'
 import { includeImports } from '../src/dependencies.ts'
 import { discover } from '../src/discovery.ts'
+import { projectMap } from '../src/module-index.ts'
 import { resolve, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mkdirSync, writeFileSync, lstatSync } from 'node:fs'
@@ -65,6 +66,11 @@ async function work({
   caps = [4096, 4096, 4096, 4096],
   editMode
 }) {
+  if (delivery === 'map') {
+    const { root, listed, filter, page, limited } = workspace
+    send({ type: 'map', limited, ...(await projectMap(root, listed, filter, page)) })
+    return
+  }
   if (delivery === 'recent' || delivery === 'reopen') {
     const app = runtime(root)
     try {
@@ -218,14 +224,22 @@ async function work({
       root,
       read: [],
       write: [file],
-      checks: draft.cases.map((c, i) => ({ ...c, name: 'case ' + (i + 1), file, fn: draft.fn })),
+      checks: draft.cases.map((c, i) => ({
+        ...c,
+        name: 'case ' + (i + 1),
+        file,
+        fn: draft.fn,
+        ...(draft.async ? { async: true } : {})
+      })),
       spec: {
         task:
           'Implement named ES module export function ' +
           draft.fn +
           ' in ' +
           file +
-          '. Synchronous pure function with JSON inputs and result. ' +
+          (draft.async
+            ? '. Pure async function returning a Promise resolving to a JSON value. No timers or I/O. '
+            : '. Synchronous pure function with JSON inputs and result. ') +
           draft.task,
         maxRepairs: 1
       }
@@ -329,7 +343,14 @@ async function work({
               p.checks = planChecks(
                 { ...p, checks: fixed },
                 approved.cases.map((c, i) =>
-                  i < proposed.length ? { ...proposed[i], args: c.args, expected: c.expected } : c
+                  i < proposed.length
+                    ? {
+                        ...proposed[i],
+                        args: c.args,
+                        expected: c.expected,
+                        ...(typeof c.async === 'boolean' ? { async: c.async } : {})
+                      }
+                    : c
                 )
               )
             const tasks = resolve(root, 'tasks')
@@ -363,12 +384,19 @@ process.on('message', (m) => {
   }
   if (m.type === 'begin' && !started) {
     started = true
-    work(m)
+    const execution = m.workspace?.web
+      ? import('../src/web-project.mjs').then(({ webProject }) =>
+          webProject(m, request, send, controller.signal)
+        )
+      : work(m)
+    execution
       .catch((e) =>
         send({
           type: 'failed',
           reason: [
             'source_changed',
+            'web_input',
+            'web_assertion',
             'review_unavailable',
             'redo_unavailable',
             'not_deliverable',

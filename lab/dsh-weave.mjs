@@ -7,6 +7,8 @@ import { setup } from '../dsh/setup.mjs'
 import './weave-host.mjs'
 import assert from 'node:assert/strict'
 const home = mkdtempSync(join(tmpdir(), 'weave-profile-'))
+mkdirSync(join(home, 'AppData', 'Local'), { recursive: true })
+mkdirSync(join(home, 'AppData', 'Roaming'), { recursive: true })
 const profile = join(home, 'profiles', 'web')
 const cli = resolve('.agentweave/tools/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js')
 import { createServer } from 'node:net'
@@ -26,6 +28,7 @@ writeFileSync(
   })
 )
 const env = {
+  WEAVE_GAME: process.argv.includes('--edge') ? resolve('examples/fusion') : '',
   WEAVE_ISOLATED_ROOT: root,
   WEAVE_PORT: String(port),
   WEAVE_TEST_KEY: 'fixture',
@@ -85,7 +88,7 @@ try {
   )
   const installed = readFileSync(patch, 'utf8')
   writeFileSync(patch, installed.replace(/root: .*/, 'root: ' + JSON.stringify(root)))
-  const boot = run(['--patch', extra, '--port', '0', '--no-open'], 60000)
+  const boot = run(['--patch', extra, '--port', '0', '--no-open'], env.WEAVE_GAME ? 100000 : 60000)
   writeFileSync(patch, installed)
   if (boot.status !== 0 || !boot.stdout.includes('WEAVE_COMMAND_success')) {
     console.error(
