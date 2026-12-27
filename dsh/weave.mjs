@@ -1,5 +1,15 @@
-import { readdir, readFile, lstat, realpath, opendir, mkdir, writeFile, unlink } from 'node:fs/promises'
-import { join, isAbsolute, resolve, parse, relative } from 'node:path'
+import {
+  readdir,
+  readFile,
+  lstat,
+  realpath,
+  opendir,
+  mkdir,
+  writeFile,
+  unlink,
+  stat
+} from 'node:fs/promises'
+import { join, isAbsolute, resolve, parse, relative, sep } from 'node:path'
 import { homedir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import { fork } from 'node:child_process'
@@ -28,12 +38,35 @@ export function parseExample(data) {
   throw Error('syntax')
 }
 const presetName = /^[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,31}$/
+// Windows native realpath expands short names and drive aliases that realpathSync
+// (used by the project loader) retains. Never accept aliasing through a link.
+async function checkedDirectory(raw) {
+  const path = resolve(raw)
+  const drive = parse(path).root
+  if (path === drive || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(raw)))
+    throw Error('directory')
+  let cursor = drive
+  for (const part of path.slice(drive.length).split(sep)) {
+    cursor = join(cursor, part)
+    const info = await lstat(cursor)
+    if (!info.isDirectory() || info.isSymbolicLink()) throw Error('directory')
+  }
+  const native = await realpath(path)
+  if (native === parse(native).root || /^[/\\]{2}/.test(native)) throw Error('directory')
+  if (relative(native, path)) {
+    if (process.platform !== 'win32') throw Error('directory')
+    const a = await stat(path, { bigint: true })
+    const b = await stat(native, { bigint: true })
+    if (!a.ino || a.dev !== b.dev || a.ino !== b.ino) throw Error('directory')
+  }
+  return path
+}
 async function presetDirectory(root) {
+  await mkdir(root, { recursive: true })
+  await checkedDirectory(root)
   const dir = join(root, 'model-presets')
   await mkdir(dir, { recursive: true })
-  if (!(await lstat(dir)).isDirectory() || relative(await realpath(dir), resolve(dir)))
-    throw Error('unsafe')
-  return dir
+  return checkedDirectory(dir)
 }
 async function catalog(llm) {
   const result = []
@@ -133,13 +166,7 @@ function listFiles(folder, options = []) {
 export async function openFolder(value) {
   const raw = value.trim().replace(/^"(.+)"$/, '$1')
   if (!isAbsolute(raw) || /^[/\\]{2}/.test(raw) || raw.includes('\0')) throw Error('directory')
-  const root = await realpath(raw)
-  if (
-    root === parse(root).root ||
-    relative(root, resolve(raw)) !== '' ||
-    !(await lstat(root)).isDirectory()
-  )
-    throw Error('directory')
+  const root = await checkedDirectory(raw)
   const queue = [''],
     files = []
   let visited = 0,
@@ -404,13 +431,7 @@ export function desktop(llm, config) {
         if (!raw || !isAbsolute(raw) || /^[/\\]{2}/.test(raw))
           return '用 /weave 打开网页 本机绝对目录 或 /weave 打开作品 八位编号'
         try {
-          const dir = await realpath(raw)
-          if (
-            dir === parse(dir).root ||
-            relative(dir, resolve(raw)) ||
-            !(await lstat(dir)).isDirectory()
-          )
-            throw Error()
+          const dir = await checkedDirectory(raw)
           const entries = await readdir(dir)
           if (
             !entries.includes('index.html') &&
