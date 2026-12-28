@@ -278,6 +278,7 @@ function scopeFor(folder, args, extension = false) {
   return { root: folder.root, read, write, create, ...(auto ? { listed: folder.files } : {}) }
 }
 export function desktop(llm, config) {
+  const nativeWriters = new Set()
   const root = config.root
   const prefix = () => (config.shortcut?.() === false ? '/weave' : '/aw')
   const startHint = (code) =>
@@ -2354,18 +2355,125 @@ export function desktop(llm, config) {
         return {}
       }
       if (doc.executor) {
-        const { advanceHandoff } = await handoffTools()
-        const sameSession = () => {
-          const selected = agent.model?.current?.()
-          return (
-            valid() &&
-            agent.status === 'idle' &&
-            selected?.model === doc.executor.model &&
-            selected?.provider === doc.executor.provider
-          )
+        const { advanceHandoff, runProject } = await handoffTools()
+        if (data.op === 'cancel' && doc.phase === 'running') {
+          doc.stopped = true
+          doc.detail = '已停止后续流程。正在执行的原生操作请在 DSH 中停止。'
+          return {}
+        }
+        const sameSession = () => valid() && !doc.stopped && agent.status === 'idle'
+        const { session } = agent
+        let cursor = session.seq
+        const active = () => sameSession() && session.seq === cursor
+        async function select(route) {
+          const { provider, model } = route
+          if (!(await inspectRoutes(llm, [route], ['auto'])).ready) throw Error('route')
+          const resolved = await llm.resolveCallConfig({ provider, model })
+          if (resolved.provider !== provider || resolved.model !== model || !active())
+            throw Error('route')
+          agent.model.select({ provider, model })
+          const actual = agent.model.current()
+          if (actual?.provider !== provider || actual?.model !== model) throw Error('selection')
+          cursor = session.seq
+        }
+        function update(status, detail, finished = false) {
+          doc.status = status
+          doc.detail = detail
+          doc.stamp = randomUUID()
+          if (finished) doc.phase = 'finished'
+          if (valid()) record(status + ' · ' + detail)
+          cursor = session.seq
+        }
+        async function execute(route, text) {
+          if (route === doc.repair) await select(route)
+          if (!active()) throw Error('stale')
+          const requestId = randomUUID()
+          const result = await config.submitNative(id, text, requestId)
+          if (!result?.accepted) throw Error('unconfirmed')
+          let turn,
+            report,
+            ended = false
+          const diffs = []
+          const writes = new Map()
+          const deadline = Date.now() + 1800000
+          while (valid() && !doc.stopped && Date.now() < deadline) {
+            const end = session.seq
+            for (const { type, data: e } of await session.readEvents(cursor, end)) {
+              if (type === 'user/message' && e.source?.kind === 'user' && e.source.rpcId !== requestId)
+                throw Error('interleaved')
+              if (type === 'turn/start') {
+                if (turn !== undefined) throw Error('interleaved')
+                turn = e.turn
+              }
+              if (type === 'user/message' && e.source?.rpcId === requestId) report = ''
+              if (type === 'assistant/message') {
+                const { source, content } = e.message
+                if (
+                  report === undefined ||
+                  e.turn !== turn ||
+                  source.provider !== route.provider ||
+                  source.model !== route.model ||
+                  e.interrupted
+                )
+                  throw Error('model')
+                report = content
+                  .filter((b) => b.type === 'text')
+                  .map((b) => b.text)
+                  .join('')
+                  .trim()
+              }
+              if (type === 'tool/call' && e.turn === turn && e.name === 'write') {
+                try {
+                  writes.set(e.callId, JSON.parse(e.arguments))
+                } catch {}
+              }
+              if (
+                type === 'tool/result' &&
+                e.turn === turn &&
+                Array.isArray(e.meta?.diffs) &&
+                !e.message.isError
+              ) {
+                const write = writes.get(e.message.source?.callId)
+                if (!e.meta.diffs.length && typeof write?.content === 'string')
+                  diffs.push({ path: write.file_path, newText: write.content })
+                for (const { path, oldText, newText } of e.meta.diffs)
+                  diffs.push({ path, oldText, newText })
+              }
+              if (type === 'turn/end') {
+                if (e.turn !== turn || !report || e.reason.kind !== 'completed') throw Error('turn')
+                ended = true
+              }
+            }
+            cursor = end
+            if (ended && agent.status === 'idle') return { report, diffs }
+            if (!ended && agent.status === 'idle' && session.seq === end && turn !== undefined)
+              throw Error('incomplete')
+            await new Promise((resolve) => setTimeout(resolve, 400))
+          }
+          throw Error('stopped')
         }
         if (!sameSession() || doc.stamp !== data.stamp)
           return { error: '请等待 DSH 空闲并核对原会话的执行模型。' }
+        if (data.op === 'approve' && doc.phase === 'approval') {
+          if (!Number.isSafeInteger(cursor) || typeof session.readEvents !== 'function')
+            return { error: '无法核对 DSH 执行轨迹，未提交。' }
+          if (nativeWriters.has(doc.root)) return { error: '工作区正在开发，请等待完成。' }
+          try {
+            if (
+              !(
+                await inspectRoutes(llm, [doc.executor, doc.repair, doc.reviewer], Array(3).fill('auto'))
+              ).ready
+            )
+              return { error: '阶段模型已不可用。未提交。' }
+            if (!sameSession() || doc.stamp !== data.stamp || doc.phase !== 'approval')
+              return { error: '会话或审批内容已变化，请重新核对。' }
+            await select(doc.executor)
+          } catch {
+            return { error: 'DSH 未确认选定的编程模型，已停止提交。' }
+          }
+          if (!active() || doc.stamp !== data.stamp || nativeWriters.has(doc.root))
+            return { error: '状态已变化。' }
+        }
         return advanceHandoff(doc, data.op, {
           valid: sameSession,
           revision: randomUUID,
@@ -2380,7 +2488,28 @@ export function desktop(llm, config) {
                 new AbortController().signal
               )
             ).content,
-          send: (message) => config.submitNative(id, message)
+          run: async () => {
+            nativeWriters.add(doc.root)
+            try {
+              await runProject(doc, {
+                valid: active,
+                execute,
+                update,
+                review: async (route, request) =>
+                  (
+                    await generate(
+                      llm,
+                      route,
+                      { ...request, maxTokens: 'auto' },
+                      id,
+                      new AbortController().signal
+                    )
+                  ).content
+              })
+            } finally {
+              nativeWriters.delete(doc.root)
+            }
+          }
         })
       }
       const reviewName = async (requested) => {
@@ -2567,16 +2696,22 @@ export function desktop(llm, config) {
       const { createHandoff } = await handoffTools()
       const menu = await catalog(llm)
       const planner = menu.find((t) => t.binding === data.routes?.[0])
-      const selected = agent.model?.current?.()
-      const executor = menu.find((t) => t.provider === selected?.provider && t.model === selected?.model)
-      if (!executor) return { error: '请先在 DSH 输入框右侧选择执行模型。' }
-      if (!planner || !(await inspectRoutes(llm, [planner, executor], ['auto', 'auto'])).ready)
-        return { error: '请核对规划模型和 DSH 当前模型是否可用。' }
+      const executor = menu.find((t) => t.binding === data.routes?.[1])
+      if (!executor) return { error: '请在 AgentWeave 选择编程模型。' }
+      const repair = menu.find((t) => t.binding === data.routes?.[2])
+      const reviewer = menu.find((t) => t.binding === data.routes?.[3])
+      if (
+        !planner ||
+        !repair ||
+        !reviewer ||
+        !(await inspectRoutes(llm, [planner, executor, repair, reviewer], Array(4).fill('auto'))).ready
+      )
+        return { error: '请核对规划、编程、返工和审查模型是否可用。' }
       const workspace = await checkedDirectory(data.cwd)
       if (!live() || workspace !== cwd() || jobs.get(id) !== prior || documents.has(id))
         return { error: '工作区已变化。' }
       documents.set(id, {
-        ...createHandoff({ task: data.task, workspace, planner, executor }),
+        ...createHandoff({ task: data.task, workspace, planner, executor, repair, reviewer }),
         stamp: randomUUID()
       })
       return {}
@@ -3333,10 +3468,10 @@ export function apply(ctx, config) {
   const dispatch = desktop(ctx.llm, {
     ...config,
     nativeReady: () => typeof controller?.prompt === 'function',
-    submitNative(sessionId, text) {
+    submitNative(sessionId, text, requestId) {
       if (!controller) throw Error('session_unavailable')
       return controller.prompt(
-        { sessionId, requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }] },
+        { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text }] },
         new AbortController().signal
       )
     },

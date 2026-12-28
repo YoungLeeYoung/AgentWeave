@@ -29,10 +29,13 @@ export function setup(profile, action) {
     ''
   ].join('\n')
   const sidebar = pathToFileURL(fileURLToPath(new URL('./desktop/host.mjs', import.meta.url))).href
-  const block = legacy.replace(
+  const canonical = legacy.replace(
     end,
     '    - id: agentweave-sidebar\n      name: ' + JSON.stringify(sidebar) + '\n' + end
   )
+  // DSH may insert an empty line before the closing comment on settings save.
+  const spaced = canonical.replace(end, '\n' + end)
+  const block = before.includes('\n' + spaced) ? spaced : canonical
   const oldLocation = legacy.replace(
     JSON.stringify(root),
     JSON.stringify(join(root, '..', 'agent-stage-starter', 'agent-stage-starter', '.agentweave'))
@@ -49,6 +52,8 @@ export function setup(profile, action) {
     lstatSync(plugin).isFile() &&
     [
       '4c6b64c43c88bcb3f49cb527be5c9890257572adfc0ef7d15aadf8b1fad2393a',
+      'c27510a91c6ed3d8d2e3c55a34d00fdbee0e0b50fe4910bb22217f2fd7900ba3',
+      '1ba6c68241417d3261deb3866b5f7d6fe54669c647c33444feb44197afc99dfa',
       'cc5fefc9ca73228861ce2e1dc4cf4c6d7e5c0d74016ac00196e93b510369d6d5',
       '16853b01f51210e0882317506b084c396cff733fe9b566936b7373bc5ee51c73',
       '5baf62800bce0f4a69d2ca09d7297be51cf737fcb5b1152110ddb18c1ae295ca',

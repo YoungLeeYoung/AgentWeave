@@ -71,7 +71,6 @@ window.__ModuleLoader__.load({
       const [pending, pendingOp] = React.useState('')
       const [state, set] = React.useState(null)
       const [models, list] = React.useState(null)
-      const [nativeModel, showNative] = React.useState('')
       const [routes, choose] = React.useState([])
       const [notice, tell] = React.useState('')
       const [busy, lock] = React.useState(false)
@@ -109,8 +108,6 @@ window.__ModuleLoader__.load({
           if (op === 'models') {
             const m = await request(op)
             list(m.menu)
-            const current = m.menu.find((t) => t.binding === m.native)
-            showNative(current ? current.provider + ' / ' + current.model : '')
             choose((old) => (old.length === 4 ? old : (m.selected ?? Array(4).fill(m.native ?? ''))))
             tell('')
           } else if (op === 'download') {
@@ -150,7 +147,7 @@ window.__ModuleLoader__.load({
             if (
               op === 'preview' &&
               (requestedMode === 'native'
-                ? !selected[0]
+                ? selected.length !== 4 || selected.some((v) => !v)
                 : newDocument
                   ? !selected[1]
                   : selected.some((v) => !v))
@@ -209,7 +206,8 @@ window.__ModuleLoader__.load({
             previewDraft.current = null
           }
           if (outcome) tell(outcome.error || (next.stamp === state?.stamp ? outcome.message : '') || '')
-          if (next.handoff && next.status === '已交接') fold(true)
+          if (next.handoff && op === 'approve' && next.phase === 'running') fold(true)
+          if (next.handoff && next.phase === 'finished' && state?.phase === 'running') fold(false)
           if (!next.refresh) set(next)
           else tell('任务正在切换，请刷新核对进度。')
         } catch {
@@ -460,7 +458,7 @@ window.__ModuleLoader__.load({
                       state.document
                         ? '确认创建文件'
                         : state.handoff
-                          ? '批准交给 DSH · 可能计费'
+                          ? '批准开发及自动返工 · 可能计费'
                           : '批准开发 · 可能计费',
                       'approve',
                       edited !== null || (state.filename && state.filename !== filename)
@@ -580,14 +578,7 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   null,
-                  '不限语言和文件类型。规划模型只接收需求，批准后由 DSH 当前模型检查工作区、使用原生工具并验收。',
-                  h(
-                    'div',
-                    { style: { fontWeight: 600, marginTop: 8 } },
-                    nativeModel
-                      ? '执行 · ' + nativeModel
-                      : '请在 DSH 输入框右侧选择执行模型，再打开这里。'
-                  )
+                  '批准后自动编程、只读审查，未通过时最多返工两轮并复审。审查模型接收执行报告与工具返回的文件差异。会话保留最后使用的编程或返工模型。'
                 ),
               mode === 'web' && h('div', null, '生成独立网页，可试玩和下载，不覆盖工作区。'),
               mode === 'project' &&
@@ -659,7 +650,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, margin: '10px 0' } },
-                (mode === 'native' ? stages.slice(0, 1) : stages).map((label, i) =>
+                stages.map((label, i) =>
                   h(
                     'label',
                     { key: i, style: { minWidth: 0 } },
@@ -743,7 +734,7 @@ window.__ModuleLoader__.load({
                   !plain ||
                   !input.draft.trim() ||
                   (mode === 'native'
-                    ? [routes[0]]
+                    ? routes
                     : mode === 'project' && newDocument
                       ? [routes[1]]
                       : routes
@@ -761,7 +752,7 @@ window.__ModuleLoader__.load({
           state?.phase === 'approval' &&
             !state.document &&
             edited === null &&
-            button(state.handoff ? '批准交给 DSH · 可能计费' : '批准开发 · 可能计费', 'approve'),
+            button(state.handoff ? '批准开发及自动返工 · 可能计费' : '批准开发 · 可能计费', 'approve'),
           state?.filename &&
             h(
               'button',

@@ -5,7 +5,7 @@ import { resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { desktop } from '../dsh/weave.mjs'
 
-function fixture(t, reply) {
+function fixture(t, reply, submitNative) {
   const root = mkdtempSync(resolve('.weave-smoke-'))
   const models = { a: ['fast', 'large'], b: ['large', 'critic'] }
   const calls = []
@@ -13,6 +13,7 @@ function fixture(t, reply) {
     {
       listProviders: () => Object.keys(models).map((id) => ({ id })),
       listModels: (provider) => models[provider].map((id) => ({ id })),
+      resolveCallConfig: (config) => config,
       prepareCall: async (config) => ({
         config,
         async *stream() {
@@ -26,7 +27,7 @@ function fixture(t, reply) {
         }
       })
     },
-    { root, currentDirectory: () => root }
+    { root, currentDirectory: () => root, submitNative }
   )
   t.after(async () => {
     dispatch.close()
@@ -41,6 +42,73 @@ function fixture(t, reply) {
     composer: dispatch.composer
   }
 }
+test('native approval fails closed on missing or unconfirmed coding model', async (t) => {
+  let current = { provider: 'a', model: 'large' },
+    ignore = true
+  const sent = []
+  const events = []
+  const { composer, root, models, calls } = fixture(
+    t,
+    { steps: ['inspect'], checks: ['verify'] },
+    async (id, text, rpcId) => {
+      sent.push(current)
+      events.push(
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { source: { kind: 'user', rpcId } } },
+        {
+          type: 'assistant/message',
+          data: {
+            turn: 1,
+            message: {
+              source: { provider: 'a', model: 'large' },
+              content: [{ type: 'text', text: 'completed' }]
+            }
+          }
+        },
+        { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }
+      )
+      return { accepted: true }
+    }
+  )
+  const agent = {
+    session: {
+      id: 's',
+      get seq() {
+        return events.length
+      },
+      readEvents: async (start, end) => events.slice(start, end)
+    },
+    status: 'idle',
+    model: {
+      select: (v) => {
+        if (!ignore) current = v
+      },
+      current: () => current
+    }
+  }
+  const call = (op, data = {}) => composer('s', agent, { op, cwd: root, ...data }, () => true)
+  const step = async (op, data = {}) => call(op, { stamp: (await call('state')).stamp, ...data })
+  const routes = [
+    JSON.stringify(['a', 'fast']),
+    JSON.stringify(['b', 'large']),
+    JSON.stringify(['a', 'large']),
+    JSON.stringify(['b', 'critic'])
+  ]
+  await step('preview', { mode: 'native', task: '检查工程', routes })
+  await step('start')
+  assert.equal(current.provider, 'a')
+  assert.ok((await step('approve')).error)
+  ignore = false
+  models.b = ['critic']
+  assert.ok((await step('approve')).error)
+  assert.equal(sent.length, 0)
+  models.b.push('large')
+  await step('approve')
+  assert.deepEqual(sent, [{ provider: 'b', model: 'large' }])
+  await wait(10)
+  assert.equal((await call('state')).status, '编程中止')
+  assert.deepEqual(calls, ['fast'])
+})
 test('document approval is revision-bound and cannot overwrite or escape the project', async (t) => {
   const response = { name: 'hello.txt', content: '你好！' }
   const { root, calls, composer } = fixture(t, response)

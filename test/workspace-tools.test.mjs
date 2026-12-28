@@ -10,7 +10,52 @@ import {
   suggestDocument,
   createDocument
 } from '../src/document-workspace.mjs'
-import { createHandoff, advanceHandoff, handoffText, projectRoute } from '../src/agent-handoff.mjs'
+import {
+  createHandoff,
+  advanceHandoff,
+  handoffText,
+  projectRoute,
+  runProject
+} from '../src/agent-handoff.mjs'
+
+test('project review stops on invalid output and bounds repeated repair', async () => {
+  const state = {
+    message: '需求',
+    executor: { model: 'build' },
+    repair: { model: 'repair' },
+    reviewer: { model: 'review' }
+  }
+  for (const passed of [true, false, 'false']) {
+    const calls = []
+    let final
+    await runProject(state, {
+      valid: () => true,
+      execute: async (route, message) => {
+        calls.push(route.model)
+        if (route === state.repair) assert.match(message, /具体意见/)
+        return { report: '本轮结果' }
+      },
+      review: async (route, request) => {
+        calls.push(route.model)
+        assert.match(request.prompt, /本轮结果/)
+        return JSON.stringify({ passed, feedback: '具体意见' })
+      },
+      update: (status, detail, done) => {
+        if (done) final = status
+      }
+    })
+    assert.deepEqual(
+      calls,
+      passed === false
+        ? ['build', 'review', 'repair', 'review', 'repair', 'review']
+        : ['build', 'review']
+    )
+    assert.equal(
+      final,
+      passed === true ? '审查通过' : passed === false ? '返工已达上限，需人工检查' : '审查中止'
+    )
+  }
+})
 
 test('project routing distinguishes document creation, edits and mixed-language work', () => {
   for (const task of [
