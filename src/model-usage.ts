@@ -1,6 +1,13 @@
 import { routeEvidence } from './route-evidence.ts'
 import type { Run, Target } from './core.ts'
-import { modelKey, validTarget, tokenCount, priceUsage, amountString } from './model-catalog.ts'
+import {
+  modelKey,
+  validTarget,
+  tokenCount,
+  priceUsage,
+  amountString,
+  amountUnits
+} from './model-catalog.ts'
 
 type Totals = {
   attempts: number
@@ -31,10 +38,6 @@ function empty(): Totals {
 function add(a: number, b: number) {
   if (!Number.isSafeInteger(a + b)) throw Error('usage_overflow')
   return a + b
-}
-function decimal(s: string) {
-  const [whole, part = ''] = s.split('.')
-  return BigInt(whole + part.padEnd(12, '0'))
 }
 
 // Derive one row per attempt, not per callback, database save or ACP gateway request.
@@ -82,7 +85,7 @@ export function usageReport(run: Run) {
       else {
         const sums = group.estimatedByCurrency
         sums[estimate.currency] = amountString(
-          decimal(sums[estimate.currency] ?? '0') + decimal(estimate.amount)
+          amountUnits(sums[estimate.currency] ?? '0') + amountUnits(estimate.amount)
         )
       }
     }

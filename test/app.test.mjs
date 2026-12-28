@@ -313,6 +313,22 @@ test('local API rejects other origins, streams results', async (t) => {
       assert.equal(denied.status, 400)
     }
     assert.equal((await fetch(origin + '/patch/' + randomUUID())).status, 400)
+    const allocation = async (path, data) =>
+      fetch(origin + path, {
+        method: 'POST',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'invoice.json', ...data })
+      })
+    const preview = await (
+      await allocation('/allocation', {
+        policy: { mode: 'auto', preference: 'cost', budget: '1', currency: 'USD' }
+      })
+    ).json()
+    assert.equal(preview.reason, 'no_candidate')
+    assert.equal(
+      (await allocation('/allocation/approve', { accepted: true, id: 'missing' })).status,
+      400
+    )
     const ui = await fetch(origin + '/app.js')
     assert.equal(ui.headers.get('cross-origin-resource-policy'), 'same-origin')
     assert.equal(ui.headers.get('x-content-type-options'), 'nosniff')

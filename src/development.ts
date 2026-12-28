@@ -6,6 +6,7 @@ import { diffFiles } from './audit.ts'
 import { projectWorkspace, hashFiles, contractHash, type Project } from './project.ts'
 import { projectSnapshot, projectReader } from './project-artifacts.ts'
 import { resolveArtifact } from './artifacts.ts'
+import { allocationConstraints } from './project-planner.ts'
 export { projectSnapshot }
 import { inferenceAdapter } from './inference.ts'
 import { projectGenerate, projectModels } from './gateway.ts'
@@ -23,7 +24,8 @@ export function develop(
   name: string,
   store: Store,
   control: AbortController,
-  adapter: Adapter = inferenceAdapter(p, projectModels(), projectGenerate)
+  adapter: Adapter = inferenceAdapter(p, projectModels(), projectGenerate),
+  approved?: import('./project-planner.ts').ApprovedProject
 ) {
   if (p.spec.review === false || p.spec.quick || p.spec.lab) throw Error('invalid_project')
   resolve(p.spec, adapter)
@@ -41,6 +43,11 @@ export function develop(
   mkdirSync(root, { recursive: true })
   const ws = projectWorkspace(p, folder, run.id)
   const base = hashFiles(ws.original)
+  if (approved) {
+    if (approved.baseline !== base || !p.spec.requireApproval || !adapter.supportsContextBudget)
+      throw Error('stale_plan')
+    run.allocation = structuredClone(approved.allocation)
+  }
   run.base = base
   writeFileSync(join(folder, base + '.json'), JSON.stringify(ws.original), { flag: 'wx' })
   if (p.interactive) {
@@ -92,6 +99,9 @@ export function develop(
             if (!r.ended) save(r)
           },
           approve: store.approve,
+          beforeDispatch: approved
+            ? (stage, target, run) => approved.check(stage, target, run, store.catalog)
+            : undefined,
           catalog: store.catalog,
           createContext: store.createContext
         },
@@ -99,6 +109,7 @@ export function develop(
         checkpoint,
         {
           ...ws.definition,
+          ...(approved ? { constraints: allocationConstraints(approved.allocation) } : {}),
           verifyArtifact(ref, current) {
             if (ref.id !== 'workspace') throw Error('missing_artifact')
             // New snapshots need validation before registration. Later reads require the current grant.

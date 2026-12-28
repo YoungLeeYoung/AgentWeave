@@ -102,7 +102,177 @@ function table(head, rows) {
     )
   )
 }
+const rejectLabels = {
+  ambiguous_binding: '绑定不唯一',
+  metadata: '缺少有效资料',
+  policy: '名单限制',
+  unavailable: '未配置或不可用',
+  capability: '缺少能力',
+  tools: '不支持工具',
+  window: '窗口或输出不足',
+  unknown_price: '无报价',
+  inactive_price: '报价失效',
+  currency: '币种不符'
+}
+function AllocationPanel({ project, post, start }) {
+  const [policy, setPolicy] = useState({ mode: 'auto', preference: 'cost', budget: '', currency: 'CNY' })
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState(false)
+  function change(key, value) {
+    setPolicy({ ...policy, [key]: value })
+    setPreview(null)
+  }
+  const field = (key, label) =>
+    h(
+      'label',
+      null,
+      label,
+      h('input', {
+        value: policy[key],
+        disabled: busy,
+        onChange: (e) => change(key, key === 'currency' ? e.target.value.toUpperCase() : e.target.value)
+      })
+    )
+  async function propose() {
+    setBusy(true)
+    const result = await post('/allocation', { name: project.name, policy })
+    setPreview(result ?? { ok: false, reason: 'invalid' })
+    setBusy(false)
+  }
+  async function decide(accepted) {
+    setBusy(true)
+    const result = await post('/allocation/approve', { name: project.name, id: preview.id, accepted })
+    setPreview(result ? null : { ok: false, reason: 'stale' })
+    setBusy(false)
+    if (accepted && result?.id) start(result.id)
+  }
+  const failed = {
+    busy: '待审批方案已满，请等待旧方案到期。',
+    project_window: '预计输入和预留输出超出本地窗口或工程输入上限，请缩小工程范围。',
+    unsupported_project: '当前工程流程不支持自动分配。',
+    no_candidate:
+      '缺少合格模型的阶段为 ' +
+      preview?.unavailable?.map((s) => stages[s]).join('、') +
+      '。请检查已加载的模型、能力和报价。',
+    no_single_model: '没有一个模型能承担全部阶段。',
+    over_budget: '超过预算，最低估算 ' + policy.currency + ' ' + preview?.minimum,
+    invalid: '请核对金额、模型配置和工程窗口。',
+    stale: '方案已失效或启动失败，请核对运行记录后重新预览。'
+  }
+  return h(
+    'div',
+    null,
+    h(
+      'p',
+      null,
+      '预览不调用模型。' +
+        (project.spec.maxRepairs ? '费用包含一次返工预留。' : '此工程不允许返工。') +
+        '按配置价格估算，实际费用以账单为准。批准分配后仍需核对开发计划。'
+    ),
+    h(
+      'fieldset',
+      { disabled: busy, className: 'bar' },
+      select(
+        policy.mode,
+        [
+          ['auto', '自动多模型'],
+          ['single', '同一模型完成全部阶段']
+        ],
+        (v) => change('mode', v),
+        '模型模式'
+      ),
+      select(
+        policy.preference,
+        [
+          ['cost', '费用优先'],
+          ['coverage', '预算内优先匹配任务标签']
+        ],
+        (v) => change('preference', v),
+        '偏好'
+      ),
+      field('currency', '币种'),
+      field('budget', '预算上限'),
+      button('预览分配', propose, true, !policy.budget || busy)
+    ),
+    preview && !preview.ok && h('p', { role: 'alert' }, failed[preview.reason]),
+    preview?.ok &&
+      h(
+        'div',
+        { className: 'capabilities' },
+        h(
+          'strong',
+          null,
+          '预计 ' +
+            preview.policy.currency +
+            ' ' +
+            preview.amount +
+            ' · 余额 ' +
+            preview.remaining +
+            ' · 最低可行费用 ' +
+            preview.minimum
+        ),
+        h(
+          'p',
+          null,
+          '任务标签 ' +
+            preview.signals.join('、') +
+            ' · 匹配 ' +
+            preview.hits +
+            ' 项次 · 有效至 ' +
+            new Date(preview.expires).toLocaleTimeString()
+        ),
+        h(
+          'p',
+          null,
+          (preview.policy.mode === 'single' ? '限定同一绑定。' : '允许跨模型分工。') +
+            (preview.policy.preference === 'cost'
+              ? '选择总费用最低的可行组合，同价时优先匹配更多任务标签。'
+              : '优先覆盖更多阶段任务标签，匹配数相同时选择费用更低的组合。')
+        ),
+        table(
+          [
+            '阶段',
+            '平台 / 供应商 / 模型 / 绑定',
+            '必需能力',
+            '匹配标签',
+            '预计输入 / 输出 Token',
+            '每百万输入 / 输出单价',
+            '估算'
+          ],
+          preview.choices.map((c) => [
+            stages[c.stage],
+            [c.target.platform, c.target.provider, c.target.model, c.target.binding].join(' / '),
+            c.required.join('、'),
+            c.matched.join('、') || '—',
+            c.input + ' / ' + c.output,
+            c.inputPerMillion + ' / ' + c.outputPerMillion,
+            c.amount
+          ])
+        ),
+        button('批准分配并开始规划', () => decide(true), true, busy),
+        button('放弃方案', () => decide(false), false, busy)
+      ),
+    preview?.excluded &&
+      h(
+        'details',
+        { open: !preview.ok },
+        h('summary', null, '各阶段排除原因'),
+        ...Object.entries(preview.excluded).map(([stage, counts]) =>
+          h(
+            'p',
+            { key: stage },
+            stages[stage] +
+              ' · ' +
+              (Object.entries(counts)
+                .map(([k, n]) => rejectLabels[k] + ' ' + n)
+                .join('、') || '无排除项或无已加载模型')
+          )
+        )
+      )
+  )
+}
 function App() {
+  const [automatic, setAutomatic] = useState(false)
   const [projectIndex, chooseProject] = useState(0)
   const [overrides, bind] = useState({})
   const [approval, askFirst] = useState(false)
@@ -436,119 +606,147 @@ function App() {
           h('ol', null, ...project.checks.map((c) => h('li', { key: c }, c)))
         ),
         h('h3', null, '模型协作'),
-        h(
-          'div',
-          { className: 'bar' },
-          button('恢复工程默认', () => {
-            bind({})
-            askFirst(false)
-            setRouteName('')
-            say('')
-          }),
-          ...(data.routings ?? [])
-            .filter((r) => r.project === project.name)
-            .map((r) =>
-              button(r.label, () => {
-                bind(r.routes)
-                askFirst(!!r.requireApproval)
-                setRouteName(r.label)
-                say('已载入 ' + r.label)
-              })
-            )
+        select(
+          automatic ? 'auto' : 'manual',
+          [
+            ['manual', '手动分配'],
+            ['auto', '按预算生成方案']
+          ],
+          (v) => setAutomatic(v === 'auto'),
+          '分配方式'
         ),
-        table(
-          ['阶段', '执行平台', '本机模型', '能力与参考价', '输入'],
-          projectStages.map((s) => [
-            stages[s],
-            select(
-              routes[s].platform,
-              [
-                ...(!platforms.includes(routes[s].platform) ? [[routes[s].platform, '缺少平台']] : []),
-                ...platforms.map((p) => [p, p])
-              ],
-              (platform) => chooseRoute(s, { platform }),
-              stages[s] + '执行平台'
-            ),
-            select(
-              routes[s].binding,
-              [
-                ...(!routeExists(routes[s])
-                  ? [[routes[s].binding, '缺少模型 ' + routes[s].binding]]
-                  : []),
-                ...data.models
-                  .filter((m) => m.platform === routes[s].platform)
-                  .map((m) => [m.binding, m.model])
-              ],
-              (binding) => chooseRoute(s, { binding }),
-              stages[s] + '本机模型'
-            ),
-            modelInfo(
-              data.modelCatalog?.find(
-                ({ target }) =>
-                  target.platform === routes[s].platform && target.binding === routes[s].binding
-              )
-            ),
-            {
-              plan: '需求、源码、验收条件',
-              build: '已验证的计划和源码',
-              repair: '失败项和待修源码',
-              review: '需求、计划、候选版本'
-            }[s]
-          ])
-        ),
-        !available && h('p', null, '未找到所需模型，请按 docs/projects.md 安装或更换绑定。'),
-        h(
-          'div',
-          { className: 'bar' },
-          h('input', {
-            placeholder: '工程协作模板名',
-            maxLength: 50,
-            value: routeName,
-            onChange: (e) => setRouteName(e.target.value)
-          }),
-          button(
-            (data.routings ?? []).some((r) => r.project === project.name && r.label === routeName.trim())
-              ? '更新协作模板'
-              : '保存协作模板',
-            async () => {
-              if (
-                await post('/routing', {
-                  name: project.name,
-                  label: routeName,
-                  spec: { routes, requireApproval: approval }
-                })
-              )
-                say('已保存 ' + routeName.trim())
-            },
-            false,
-            !available || !routeName.trim()
-          )
-        ),
-        h(
-          'footer',
-          null,
-          project.spec.requireApproval
-            ? '此工程要求批准计划'
-            : toggle('编程前确认计划', approval, askFirst),
-          button(
-            sending ? '正在启动…' : '开始本地开发  →',
-            async () => {
-              send(true)
-              const result = await post('/develop', {
-                name: project.name,
-                spec: { routes, requireApproval: approval }
-              })
-              send(false)
-              if (result) {
-                pick(result.id)
+        automatic
+          ? h(AllocationPanel, {
+              key: project.name,
+              project,
+              post,
+              start: (id) => {
+                pick(id)
                 go(1)
                 say('')
               }
-            },
-            true,
-            !available || sending
-          )
-        )
+            })
+          : h(
+              React.Fragment,
+              null,
+              h(
+                'div',
+                { className: 'bar' },
+                button('恢复工程默认', () => {
+                  bind({})
+                  askFirst(false)
+                  setRouteName('')
+                  say('')
+                }),
+                ...(data.routings ?? [])
+                  .filter((r) => r.project === project.name)
+                  .map((r) =>
+                    button(r.label, () => {
+                      bind(r.routes)
+                      askFirst(!!r.requireApproval)
+                      setRouteName(r.label)
+                      say('已载入 ' + r.label)
+                    })
+                  )
+              ),
+              table(
+                ['阶段', '执行平台', '本机模型', '能力与参考价', '输入'],
+                projectStages.map((s) => [
+                  stages[s],
+                  select(
+                    routes[s].platform,
+                    [
+                      ...(!platforms.includes(routes[s].platform)
+                        ? [[routes[s].platform, '缺少平台']]
+                        : []),
+                      ...platforms.map((p) => [p, p])
+                    ],
+                    (platform) => chooseRoute(s, { platform }),
+                    stages[s] + '执行平台'
+                  ),
+                  select(
+                    routes[s].binding,
+                    [
+                      ...(!routeExists(routes[s])
+                        ? [[routes[s].binding, '缺少模型 ' + routes[s].binding]]
+                        : []),
+                      ...data.models
+                        .filter((m) => m.platform === routes[s].platform)
+                        .map((m) => [m.binding, m.model])
+                    ],
+                    (binding) => chooseRoute(s, { binding }),
+                    stages[s] + '本机模型'
+                  ),
+                  modelInfo(
+                    data.modelCatalog?.find(
+                      ({ target }) =>
+                        target.platform === routes[s].platform && target.binding === routes[s].binding
+                    )
+                  ),
+                  {
+                    plan: '需求、源码、验收条件',
+                    build: '已验证的计划和源码',
+                    repair: '失败项和待修源码',
+                    review: '需求、计划、候选版本'
+                  }[s]
+                ])
+              ),
+              !available && h('p', null, '未找到所需模型，请按 docs/projects.md 安装或更换绑定。'),
+              h(
+                'div',
+                { className: 'bar' },
+                h('input', {
+                  placeholder: '工程协作模板名',
+                  maxLength: 50,
+                  value: routeName,
+                  onChange: (e) => setRouteName(e.target.value)
+                }),
+                button(
+                  (data.routings ?? []).some(
+                    (r) => r.project === project.name && r.label === routeName.trim()
+                  )
+                    ? '更新协作模板'
+                    : '保存协作模板',
+                  async () => {
+                    if (
+                      await post('/routing', {
+                        name: project.name,
+                        label: routeName,
+                        spec: { routes, requireApproval: approval }
+                      })
+                    )
+                      say('已保存 ' + routeName.trim())
+                  },
+                  false,
+                  !available || !routeName.trim()
+                )
+              ),
+              h(
+                'footer',
+                null,
+                project.spec.requireApproval
+                  ? '此工程要求批准计划'
+                  : toggle('编程前确认计划', approval, askFirst),
+                button(
+                  sending ? '正在启动…' : '开始本地开发  →',
+                  async () => {
+                    send(true)
+                    const result = await post('/develop', {
+                      name: project.name,
+                      spec: { routes, requireApproval: approval }
+                    })
+                    send(false)
+                    if (result) {
+                      pick(result.id)
+                      go(1)
+                      say('')
+                    }
+                  },
+                  true,
+                  !available || sending
+                )
+              )
+            )
       )
     : h('p', null, '当前服务没有已登记的工程。')
   const timeline = current
@@ -562,6 +760,29 @@ function App() {
           '运行记录'
         ),
         h('h3', null, current.spec.task),
+        current.allocation &&
+          h(
+            'p',
+            null,
+            '批准预算 ' +
+              current.allocation.policy.currency +
+              ' ' +
+              current.allocation.policy.budget +
+              ' · 方案估算 ' +
+              current.allocation.amount +
+              ' · 已报告用量折算 ' +
+              (current.usageTotals ? estimateText(current.usageTotals) : '未知')
+          ),
+        current.allocationError &&
+          h(
+            'p',
+            { role: 'alert' },
+            {
+              budget: '剩余预算不足',
+              unknown_usage: '上次用量不完整',
+              stale_plan: '工程、模型或报价已变化'
+            }[current.allocationError] || '当前方案无法继续'
+          ),
         h(
           'p',
           null,

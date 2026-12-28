@@ -124,6 +124,11 @@ function units(rate: string) {
   const [whole, part = ''] = rate.split('.')
   return BigInt(whole + part.padEnd(6, '0'))
 }
+export function amountUnits(s: string) {
+  if (typeof s !== 'string' || !/^(0|[1-9]\d*)(\.\d{1,12})?$/.test(s)) throw Error('invalid_amount')
+  const [whole, part = ''] = s.split('.')
+  return BigInt(whole + part.padEnd(12, '0'))
+}
 export function amountString(value: bigint) {
   const raw = value.toString().padStart(13, '0')
   return (raw.slice(0, -12) + '.' + raw.slice(-12)).replace(/\.?0+$/, '')

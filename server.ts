@@ -13,6 +13,9 @@ import { verifiedPatch } from './src/development.ts'
 import { usageReport } from './src/model-usage.ts'
 import type { ModelProfile } from './src/model-catalog.ts'
 import { projectModels } from './src/gateway.ts'
+import { modelCatalog } from './src/model-catalog.ts'
+import { projectPlanner } from './src/project-planner.ts'
+import { localLimits } from './src/local.ts'
 
 export function serve(
   root = '.agentweave',
@@ -27,6 +30,7 @@ export function serve(
   profiles: ModelProfile[] = []
 ) {
   const app = runtime(root, profiles)
+  const planner = projectPlanner(modelCatalog(profiles), projectModels, localLimits)
   const registered = projectPaths.map((path) => ({ name: basename(path), config: loadProject(path) }))
   if (new Set(registered.map((r) => r.name)).size !== registered.length)
     throw Error('duplicate project names')
@@ -121,10 +125,32 @@ export function serve(
           raw += chunk
           if (raw.length > 16000) throw Error()
         }
-        const { spec, name, id, version, accepted, label } = JSON.parse(raw)
+        const { spec, name, id, version, accepted, label, policy } = JSON.parse(raw)
         let result = {}
         if (url === '/run') result = { id: app.launch(spec).run.id }
-        else if (url === '/develop' || url === '/routing') {
+        else if (url === '/allocation' || url === '/allocation/approve') {
+          const entry = registered.find((p) => p.name === name)
+          if (!entry) throw Error('unknown project')
+          if (url === '/allocation') {
+            try {
+              result = planner.preview(entry.config, policy)
+            } catch (error) {
+              const reason = error instanceof Error ? error.message : ''
+              result = {
+                ok: false,
+                reason: ['busy', 'project_window', 'unsupported_project'].includes(reason)
+                  ? reason
+                  : 'invalid'
+              }
+            }
+          } else if (accepted === false) planner.discard(id)
+          else {
+            const { config, approved } = planner.approve(entry.config, id, accepted)
+            result = {
+              id: app.project(config, entry.name, undefined, undefined, undefined, approved).run.id
+            }
+          }
+        } else if (url === '/develop' || url === '/routing') {
           const entry = registered.find((p) => p.name === name)
           if (!entry) throw Error('unknown project')
           const config = structuredClone(entry.config)

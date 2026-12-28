@@ -1,6 +1,8 @@
 # 架构决策与验收设计
 
-当前受控工程的阶段交接、恢复范围与跨模型验证见 [Phase 1 完整性报告](docs/phase-1-integrity.md)。模型能力来源、价格快照和用量证据分级见 [Phase 2A](docs/phase-2a-models.md)。能力目录只补充现有目标的资料，执行分工继续由用户指定。
+[Phase 2B 分配器](docs/phase-2b-planning.md) 使用 Phase 2A 目录提出候选分工，审批通过后交给现有工作流。目录仍然没有注册、切换模型或扩大工具权限的能力。
+
+当前受控工程的阶段交接、恢复范围与跨模型验证见 [Phase 1 完整性报告](docs/phase-1-integrity.md)。模型能力来源、价格快照和用量证据分级见 [Phase 2A](docs/phase-2a-models.md)。手动模式继续由用户指定每个阶段的模型。
 
 ## 通用工程与宿主适配
 

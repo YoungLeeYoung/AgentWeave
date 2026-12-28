@@ -23,6 +23,9 @@ import { chat } from '../src/local.ts'
 import { deliver, recoverPatch } from '../src/delivery.ts'
 import { exportCsv } from '../src/report.ts'
 import { runtime } from '../src/runtime.ts'
+import { projectPlanner } from '../src/project-planner.ts'
+import { modelCatalog } from '../src/model-catalog.ts'
+import { localLimits } from '../src/local.ts'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 
@@ -75,6 +78,163 @@ function setup(t) {
 function edits(code) {
   return { 'src/calculate.js': code, 'src/index.js': lib }
 }
+const policy = { mode: 'auto', preference: 'cost', currency: 'USD', budget: '1' }
+function planningFixture(t) {
+  const setupData = setup(t)
+  const source = { kind: 'manual', updatedAtMs: 1 }
+  const profiles = catalog.map((target, i) => ({
+    target,
+    source,
+    available: true,
+    configured: true,
+    contextWindow: 8192,
+    maxOutputTokens: 1536,
+    capabilities: [['plan', 'code', 'repair', 'review'][i]],
+    price: {
+      currency: 'USD',
+      inputPerMillion: '1',
+      outputPerMillion: '2',
+      source,
+      validUntilMs: Number.MAX_SAFE_INTEGER
+    }
+  }))
+  const live = [...catalog]
+  const planner = projectPlanner(modelCatalog(profiles), () => live, localLimits)
+  return { ...setupData, planner, profiles, live }
+}
+test('one-use allocation approval binds source and live routes, without dispatch on preview', (t) => {
+  const { project, planner, root, live } = planningFixture(t)
+  const preview = () => planner.preview(project, policy)
+  const denied = preview()
+  assert.throws(() => planner.approve(project, denied.id, false), /approval_required/)
+  assert.throws(() => planner.approve(project, denied.id, true), /approval_required/)
+  const changed = preview()
+  writeFileSync(join(root, 'src/rate.js'), 'export const rate=4')
+  assert.throws(() => planner.approve(project, changed.id, true), /stale_plan/)
+  const absent = preview()
+  live.pop()
+  assert.throws(() => planner.approve(project, absent.id, true), /stale_plan/)
+})
+test('single-model approval covers all stages and expires before dispatch', async (t) => {
+  const { temp, project, profiles } = planningFixture(t)
+  const profile = { ...profiles[0], capabilities: ['plan', 'code', 'repair', 'review'] }
+  let now = 100
+  const planner = projectPlanner(
+    modelCatalog([profile]),
+    () => [profile.target],
+    localLimits,
+    () => now
+  )
+  const preview = () => planner.preview(project, { ...policy, mode: 'single' })
+  const expired = preview()
+  now = expired.expires
+  assert.throws(() => planner.approve(project, expired.id, true), /approval_required/)
+  const { config, approved } = planner.approve(project, preview().id, true)
+  const app = runtime(temp, [profile])
+  const log = []
+  try {
+    const adapter = inferenceAdapter(
+      config,
+      [profile.target],
+      async (target, prompt, schema, signal, stage) => {
+        log.push([stage, target.model])
+        return {
+          model: target.model,
+          content: JSON.stringify(
+            {
+              plan: { steps: ['implement'] },
+              build: edits(main),
+              review: { accepted: true, reason: 'ok' }
+            }[stage]
+          ),
+          inputTokens: 12,
+          outputTokens: 8
+        }
+      }
+    )
+    const run = await app.project(config, 'demo', undefined, async () => true, adapter, approved).done
+    assert.equal(run.status, 'passed')
+    assert.deepEqual(log, [
+      ['plan', 'planner'],
+      ['build', 'planner'],
+      ['review', 'planner']
+    ])
+    assert.equal(app.usage(run.id).totals.observedRequests, 3)
+  } finally {
+    app.close()
+  }
+})
+test('approved allocation executes through plan approval, build, conditional repair and review', async (t) => {
+  const { temp, project, planner, profiles } = planningFixture(t)
+  const preview = planner.preview(project, policy)
+  assert.equal(preview.ok, true)
+  assert.equal(preview.choices.length, 4)
+  preview.choices[0].target.model = 'tamper'
+  const { config, approved } = planner.approve(project, preview.id, true)
+  assert.throws(() => planner.approve(project, preview.id, true), /approval_required/)
+  const app = runtime(temp, profiles)
+  const log = []
+  try {
+    let approvals = 0
+    const run = await app.project(
+      config,
+      'demo',
+      undefined,
+      async () => {
+        approvals++
+        return true
+      },
+      inferenceAdapter(config, catalog, generator(log)),
+      approved
+    ).done
+    assert.equal(
+      run.status,
+      'passed',
+      JSON.stringify(run.events.map((e) => [e.stage, e.errorCode, e.state]))
+    )
+    assert.equal(approvals, 1)
+    assert.deepEqual(
+      log.map((e) => e.target.model),
+      catalog.map((c) => c.model)
+    )
+    assert.equal(run.allocation.amount, preview.amount)
+    assert.deepEqual(app.context(run.id).constraints.budget, { currency: 'USD', amountMinor: 100 })
+    assert.ok(log.every((item) => item.prompt.includes('Approved run budget: USD 1')))
+    assert.equal(app.usage(run.id).totals.estimatedByCurrency.USD, '0.000112')
+  } finally {
+    app.close()
+  }
+})
+test('automatic execution stops after rejected plan, unknown usage, overspend or lost binding', async (t) => {
+  for (const reason of ['rejected', 'unknown_usage', 'budget', 'stale_plan']) {
+    const { temp, project, planner, profiles, live } = planningFixture(t)
+    const { config, approved } = planner.approve(project, planner.preview(project, policy).id, true)
+    const app = runtime(temp, profiles)
+    const log = [],
+      generate = generator(log)
+    try {
+      const adapter = inferenceAdapter(config, catalog, async (...args) => {
+        const reply = await generate(...args)
+        if (reason === 'unknown_usage') delete reply.inputTokens
+        if (reason === 'budget') reply.inputTokens = 1000000
+        if (reason === 'stale_plan') live.pop()
+        return reply
+      })
+      const run = await app.project(
+        config,
+        'demo',
+        undefined,
+        async () => reason !== 'rejected',
+        adapter,
+        approved
+      ).done
+      assert.equal(reason === 'rejected' ? run.status : run.allocationError, reason)
+      assert.equal(log.length, 1)
+    } finally {
+      app.close()
+    }
+  }
+})
 function generator(log = [], override = {}) {
   return async (target, prompt) => {
     log.push({ target, prompt })

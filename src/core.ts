@@ -88,12 +88,15 @@ export interface Verifier {
   check(version: string, signal: AbortSignal): Promise<Report>
 }
 export interface Store {
+  beforeDispatch?: (stage: Stage, target: Target, run: Run) => void
   catalog?: Catalog
   createContext?(initial: TaskContextV1): ContextHead
   save(run: Run): void
   approve?(run: Run, signal: AbortSignal): Promise<boolean>
 }
 export type Run = {
+  allocation?: import('./model-planner.ts').Allocation
+  allocationError?: string
   id: string
   spec: Spec
   status: string
@@ -178,6 +181,17 @@ export async function runFlow(
   async function ask(stage: Stage, input: object) {
     if (run.events.filter((e) => e.target).length >= (spec.maxCalls ?? 4)) throw Error('budget')
     const target = targets.get(stage)!
+    if (store.beforeDispatch) {
+      try {
+        store.beforeDispatch(stage, target, run)
+      } catch (error) {
+        run.allocationError =
+          error instanceof Error && ['budget', 'stale_plan', 'unknown_usage'].includes(error.message)
+            ? error.message
+            : 'allocation_blocked'
+        throw error
+      }
+    }
     const delivery = contextFlow?.prepare(stage, target, workspace.snapshot().version)
     if (delivery) input = { ...input, handoff: delivery.packet }
     start(stage, target)
@@ -373,7 +387,7 @@ export async function runFlow(
         ? 'cancelled'
         : error instanceof Error && error.message === 'budget'
           ? 'budget_reached'
-          : event?.stage === 'check'
+          : !run.allocationError && event?.stage === 'check'
             ? 'verification_error'
             : 'blocked'
     if (event?.state === 'running') {

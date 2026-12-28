@@ -1,6 +1,6 @@
 # AgentWeave
 
-AgentWeave 让你为规划、编程、审查和返工分别选择执行平台、供应商和模型。当前使用手动分工。受控 JS/TS 工程支持独立验收、跨模型上下文交接、SQLite 检查点和补丁交付。DSH 通用工程沿用原生工具与审批，独立验收能力取决于执行路径。
+AgentWeave 让你为规划、编程、审查和返工分别选择执行平台、供应商和模型。默认手动分工。受控 JS/TS 工程也可以按预算生成单模型或多模型方案，经批准后执行。工程流程支持独立验收、跨模型上下文交接、SQLite 检查点和补丁交付。DSH 通用工程沿用原生工具与审批。
 
 ## 当前进度
 
@@ -9,6 +9,7 @@ AgentWeave 让你为规划、编程、审查和返工分别选择执行平台、
 | Phase 1 · 跨模型交接 | [完整性验收报告](docs/phase-1-integrity.md) · [阶段输入预算](docs/phase-1e-context-window.md) |
 | 检查点与安全恢复 | [中断后查看状态和复验](docs/phase-1d-persistence.md) · [产物读取边界](docs/phase-1d1-artifacts.md) |
 | Phase 2A · 模型与费用 | [目录字段、价格有效期、用量与估算](docs/phase-2a-models.md) |
+| Phase 2B · 预算内分配 | [规划规则、审批、执行保护与测试](docs/phase-2b-planning.md) |
 
 **首次使用**可直接跳到[快速开始](#快速开始)。只想离线验证可运行 `node --test test/model-catalog.test.mjs test/task-context.test.mjs`，不需要 API 密钥。
 
@@ -18,7 +19,18 @@ AgentWeave 让你为规划、编程、审查和返工分别选择执行平台、
 2. 可选配置见 [目录样例](examples/model-catalog.json)。样例使用虚构模型和已过期价格。复制到本地后，按实际绑定、能力来源、价格和有效期填写，不要放入密钥。用 `node server.ts --catalog my-models.json` 载入。该参数只作用于这次控制台进程，不会修改 DSH 配置。
 3. 在工程模型选择表查看能力和参考单价。运行后在统计页查看输入和输出 Token、按币种汇总的估算及缺失标记，或导出阶段 CSV。实付需要供应商账单。DSH 路由、模型响应和网关请求分别统计。
 
-当前目录只为已有模型补充信息。自动选模、预算内分配和自动重规划尚未启用。
+### 按预算生成模型方案
+
+先在仓库根目录运行 `node scripts/plan-demo.ts`。演示使用 invoice 工程和虚构价格，不调用模型。对比同一预算下不同方案的阶段分配、预计 Token 和费用。
+
+在本机控制台使用自动分配时，请按以下步骤操作。
+
+1. 为已安装的工程模型填写有效目录。目标的 platform、provider、model、binding 必须与本机目录一致。运行 `node --input-type=module -e "import {projectModels} from './src/gateway.ts'; console.table(projectModels())"` 查看绑定。
+2. 按实际资料填写 configured、available、contextWindow、maxOutputTokens、能力和有效价格。阶段标签依次为 `plan`、`code`、`repair`、`review`。只有确实具备的能力才应标注。未知价格不会当作免费。
+3. 启动 `node server.ts --catalog my-models.json`，在「工程开发 → 模型协作」选择「按预算生成方案」。输入币种、预算，选择单模型或自动多模型，再点击「预览分配」。
+4. 核对绑定、单价、预计用量及返工预留。点击「批准分配并开始规划」才会调用规划模型。开发计划仍要单独批准。统计页和运行时间线可查看用量折算。
+
+预算按目录单价和预计 Token 计算，无法保证供应商最终账单。资料不足、报价失效或剩余预算不足时停止。不会自动换模型或改用手动路线。当前自动入口仅覆盖本机控制台已登记的受控工程，DSH 原生通用工程继续使用手动配置。
 
 <details>
 <summary>历史版本与 DSH 功能变更</summary>

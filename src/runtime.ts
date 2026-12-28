@@ -339,7 +339,8 @@ export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] 
       name: string,
       control = new AbortController(),
       decision = approve,
-      adapter?: import('./core.ts').Adapter
+      adapter?: import('./core.ts').Adapter,
+      approved?: import('./project-planner.ts').ApprovedProject
     ) {
       if (closing || active.size >= 4) throw Error('busy')
       const { run, done, folder } = develop(
@@ -348,7 +349,8 @@ export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] 
         name,
         { save, approve: decision, createContext: contexts.create, catalog },
         control,
-        adapter
+        adapter,
+        approved
       )
       active.set(run.id, control)
       return {

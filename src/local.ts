@@ -40,6 +40,7 @@ async function freePort() {
   await new Promise<void>((resolve) => server.close(() => resolve()))
   return port
 }
+export const localLimits = { window: 8192, output: 1536 } as const
 export async function chat(
   base: string,
   key: string,
@@ -72,7 +73,7 @@ export async function chat(
       ],
       temperature: 0,
       seed: 42,
-      max_tokens: 1536,
+      max_tokens: localLimits.output,
       stream: false,
       response_format: Object.keys(schema).length
         ? { type: 'json_schema', json_schema: { name: 'result', strict: true, schema } }
@@ -114,7 +115,7 @@ export const localGenerate: Generate = async (target, prompt, schema, signal) =>
       '--parallel',
       '1',
       '--ctx-size',
-      '8192',
+      String(localLimits.window),
       '--threads',
       '4',
       '--n-gpu-layers',

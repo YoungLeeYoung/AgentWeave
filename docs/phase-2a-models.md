@@ -1,5 +1,7 @@
 # Phase 2A · 模型能力、价格和用量
 
+本页说明目录与用量层。后续可选的自动分配入口见 [Phase 2B](phase-2b-planning.md)。
+
 ## 接入边界
 
 [model-catalog.ts](../src/model-catalog.ts) 给现有 Target 增加旁路元数据。四个原始值 platform、provider、model、binding 必须完全匹配，大小写敏感。相同模型名、不同平台或不同供应商各自独立。原始绑定不改写。未提供资料时 profile 为 null。目录不能注册新模型、改变手动分工、切换平台或授予工具权限。
