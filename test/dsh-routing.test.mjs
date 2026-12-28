@@ -1,11 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { desktop } from '../dsh/weave.mjs'
 
-function fixture(t) {
+function fixture(t, reply) {
   const root = mkdtempSync(resolve('.weave-smoke-'))
   const models = { a: ['fast', 'large'], b: ['large', 'critic'] }
   const calls = []
@@ -20,7 +20,7 @@ function fixture(t) {
           yield {
             type: 'text-delta',
             index: 0,
-            text: JSON.stringify({ steps: ['按钮'], actions: ['click:#go'] })
+            text: JSON.stringify(reply ?? { steps: ['按钮'], actions: ['click:#go'] })
           }
           yield { type: 'finish', reason: { kind: 'stop' } }
         }
@@ -41,6 +41,47 @@ function fixture(t) {
     composer: dispatch.composer
   }
 }
+test('document approval is revision-bound and cannot overwrite or escape the project', async (t) => {
+  const response = { name: 'hello.txt', content: '你好！' }
+  const { root, calls, composer } = fixture(t, response)
+  const log = []
+  const agent = { session: { id: 's', append: (type, data) => log.push({ type, data }) } }
+  const call = (op, extra = {}) => composer('s', agent, { op, cwd: root, ...extra }, () => true)
+  const step = async (op, extra = {}) => call(op, { stamp: (await call('state')).stamp, ...extra })
+  const { menu } = await call('models')
+  const task = { mode: 'project', task: '新建 .txt 文件', routes: Array(4).fill(menu[0].binding) }
+  const file = resolve(root, 'hello.txt')
+  await step('preview', task)
+  assert.equal(calls.length, 0)
+  const preview = await call('state')
+  await step('start')
+  assert.equal((await call('state')).phase, 'approval')
+  assert.equal(existsSync(file), false)
+  assert.ok((await call('approve', { stamp: preview.stamp })).error)
+  writeFileSync(file, 'original')
+  await step('approve')
+  assert.equal(readFileSync(file, 'utf8'), 'original')
+  assert.match((await call('state')).detail, /未覆盖/)
+  assert.equal((await call('state')).filename, 'hello-2.txt')
+  await step('rename', { filename: '会议纪要.txt' })
+  assert.equal((await call('state')).filename, '会议纪要.txt')
+  const beforeEdit = await call('state')
+  await step('revise', { value: '本周记录' })
+  assert.ok((await call('approve', { stamp: beforeEdit.stamp })).error)
+  await step('approve')
+  assert.equal(readFileSync(resolve(root, '会议纪要.txt'), 'utf8'), '本周记录')
+  assert.equal(calls.length, 1)
+  await step('preview', { ...task, task: '创建一份名为“项目排期.txt”的文件' })
+  await step('start')
+  assert.equal((await call('state')).filename, '项目排期.txt')
+  await step('cancel')
+  response.name = '../outside.txt'
+  await step('preview', task)
+  await step('start')
+  assert.equal((await call('state')).status, '未写入')
+  assert.ok(log.some((e) => e.type === 'command/done'))
+  assert.doesNotMatch(JSON.stringify(log), /你好！/)
+})
 test('composer resolves ambiguous project entries without a command or model request', async (t) => {
   const { composer, root, calls } = fixture(t)
   for (const name of ['alpha.js', 'beta.js'])

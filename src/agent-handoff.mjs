@@ -1,0 +1,130 @@
+// No host dependencies. An adapter supplies the planner and a verified native agent.
+// Classify explicit file requests only. Unclear tasks stay with local project discovery.
+export function projectRoute(task) {
+  const text = task.replace(/https?:\/\/[^\s]+/gi, '')
+  const files = [
+    ...text.matchAll(
+      /(?:[\w\u4e00-\u9fff-]+[\\/])*[\w\u4e00-\u9fff-]*\.([a-z][a-z0-9]{0,14})(?![a-z0-9_.])/gi
+    )
+  ]
+  if (!files.length || files.every((m) => /^(?:js|mjs|ts)$/i.test(m[1]))) return 'project'
+  if (files.length !== 1 || !/^(?:txt|md)$/i.test(files[0][1]) || /[\\/]/.test(files[0][0]))
+    return 'native'
+  const intent = text.slice(0, files[0].index + files[0][0].length)
+  if (
+    /修改|更新|追加|重命名|删除|覆盖|打开|读取|分析|检查|已有|现有|\b(edit|append|update|delete|rename|read|review|existing)\b/i.test(
+      intent
+    )
+  )
+    return 'native'
+  return /新建|创建|生成|写个|写一|制作|保存为|\b(create|make|write|new)\b/i.test(text)
+    ? 'document'
+    : 'native'
+}
+export function planningRequest(task) {
+  return {
+    schema: { steps: ['string'], checks: ['string'] },
+    prompt: [
+      'Plan this workspace task for another development agent. You cannot see the workspace.',
+      'Return concise JSON in the user language with 1-6 plain text steps and 1-4 acceptance checks.',
+      'Describe outcomes, not commands. Do not invent files or claim execution. No shell commands.',
+      task
+    ].join('\n')
+  }
+}
+
+export function handoffText(task, output) {
+  const parsed = JSON.parse(output)
+  function items(list, max) {
+    if (!Array.isArray(list) || !list.length || list.length > max) throw Error('invalid_plan')
+    return list
+      .map((s, i) => {
+        if (
+          typeof s !== 'string' ||
+          !s.trim() ||
+          s.length > 350 ||
+          /[\x00-\x1f\u202a-\u202e\u2066-\u2069]/.test(s)
+        )
+          throw Error('invalid_plan')
+        return i + 1 + '. ' + s.trim()
+      })
+      .join('\n')
+  }
+  return [
+    '请在当前工作区完成以下需求：',
+    task,
+    '',
+    '建议步骤（仅供参考，以原需求及实际文件为准）',
+    items(parsed?.steps, 6),
+    '验收目标',
+    items(parsed?.checks, 4),
+    '请先检查实际工程，遵守现有权限和项目约定。完成后说明修改和实际验证结果。'
+  ].join('\n')
+}
+
+export function createHandoff({ task, workspace, planner, executor }) {
+  return {
+    task,
+    root: workspace,
+    target: planner,
+    executor,
+    phase: 'preview',
+    status: '通用工程预览',
+    detail: [
+      '工作区 ' + workspace,
+      '规划 ' + planner.provider + ' / ' + planner.model + ' · 只发送需求',
+      '执行 ' + executor.provider + ' / ' + executor.model + ' · 使用当前会话和原生工具权限',
+      '批准后由宿主执行并报告结果。',
+      task
+    ].join('\n')
+  }
+}
+
+export async function advanceHandoff(state, op, { plan, send, valid, record, revision }) {
+  if (op === 'start' && state.phase === 'preview') {
+    state.phase = 'running'
+    state.stamp = revision()
+    state.status = '规划中'
+    record('规划 · ' + state.target.provider + ' / ' + state.target.model, undefined, '通用工程')
+    try {
+      const output = await plan(planningRequest(state.task))
+      if (!valid()) throw Error('stale')
+      state.message = handoffText(state.task, output)
+      state.detail =
+        '将下列内容发送到当前会话，由 ' +
+        state.executor.provider +
+        ' / ' +
+        state.executor.model +
+        ' 执行：\n\n' +
+        state.message
+      state.phase = 'approval'
+      state.status = '核对提交内容'
+      record('规划完成 · 待批准提交')
+    } catch {
+      state.phase = 'finished'
+      state.status = '未提交'
+      state.detail = '规划未完成、格式无效或会话已变化。未交给执行模型。'
+      record(state.detail)
+    }
+    state.stamp = revision()
+    return {}
+  }
+  if (op !== 'approve' || state.phase !== 'approval') return { error: '请先核对当前阶段。' }
+  if (!valid()) return { error: '会话、目录或执行模型已变化，请先核对。' }
+  state.phase = 'running'
+  state.status = '提交中'
+  state.stamp = revision()
+  try {
+    const result = await send(state.message)
+    if (!result?.accepted) throw Error('unconfirmed')
+    state.status = '已交接'
+    state.detail = '已批准并交给当前会话。请在原生对话中查看执行、权限请求和验收结果。'
+  } catch {
+    state.status = '提交未确认'
+    state.detail = '请先核对原生对话和队列，勿重复提交。'
+  }
+  state.stamp = revision()
+  state.phase = 'finished'
+  record(state.detail)
+  return {}
+}

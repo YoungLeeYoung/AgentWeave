@@ -374,7 +374,13 @@ async function work({
     )
     send({ type: 'started', id: run.id })
     const result = await done
-    send({ type: 'done', id: run.id, status: result.status })
+    const report = result.events?.findLast((e) => e.report)?.report
+    send({
+      type: 'done',
+      id: run.id,
+      status: result.status,
+      checks: report ? report.count - report.failures.length + '/' + report.count : undefined
+    })
   } finally {
     app.close()
   }

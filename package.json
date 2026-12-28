@@ -2,7 +2,7 @@
   "name": "agentweave",
   "private": true,
   "type": "module",
-  "version": "0.17.0",
+  "version": "0.19.0",
   "engines": {
     "node": ">=24.22.3"
   },
@@ -13,6 +13,7 @@
     "deliver": "node deliver.ts",
     "test:projects": "node --test lab/projects.mjs",
     "test:browser": "node --test lab/browser.mjs",
+    "test:dsh": "node lab/sidebar.mjs",
     "demo": "node cli.ts",
     "test": "node --test",
     "test:lab": "node --test lab/acceptance.mjs",

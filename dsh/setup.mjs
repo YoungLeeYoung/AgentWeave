@@ -49,6 +49,8 @@ export function setup(profile, action) {
     lstatSync(plugin).isFile() &&
     [
       '4c6b64c43c88bcb3f49cb527be5c9890257572adfc0ef7d15aadf8b1fad2393a',
+      'cc5fefc9ca73228861ce2e1dc4cf4c6d7e5c0d74016ac00196e93b510369d6d5',
+      '16853b01f51210e0882317506b084c396cff733fe9b566936b7373bc5ee51c73',
       '5baf62800bce0f4a69d2ca09d7297be51cf737fcb5b1152110ddb18c1ae295ca',
       '97157ee9e6e52ad77cc27613a5aef4179a2699bbe87be8c75331cc7a1c27887f',
       '7afe0c6c700d1949901b985ef86a30c530a11e515c92bc8871d4fab0df92f29a',

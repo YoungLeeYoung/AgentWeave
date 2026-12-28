@@ -419,5 +419,11 @@ export async function webProject(
     writeFileSync(join(out, 'index.html'), site, { flag: 'wx' })
   }
   save()
-  send({ type: 'done', id: run.id, status: run.status })
+  const report = run.events.findLast((e) => e.report)?.report
+  send({
+    type: 'done',
+    id: run.id,
+    status: run.status,
+    checks: report ? report.count - report.failures.length + '/' + report.count : undefined
+  })
 }

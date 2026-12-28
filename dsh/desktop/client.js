@@ -6,22 +6,57 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const launchers = new Map()
     function Composer({ sessionId }) {
+      const [enabled, enable] = React.useState(false)
+      React.useEffect(() => {
+        enable(false)
+      }, [sessionId])
       return h(
-        'button',
-        {
-          type: 'button',
-          title: 'AgentWeave · 当前工作区',
-          style: {
-            border: 0,
-            padding: '5px 9px',
-            fontSize: 13,
-            color: 'inherit',
-            background: 'transparent',
-            cursor: 'pointer'
+        React.Fragment,
+        null,
+        h(
+          'button',
+          {
+            type: 'button',
+            title: 'AgentWeave · 当前工作区',
+            style: {
+              border: 0,
+              padding: '5px 9px',
+              fontSize: 13,
+              color: 'inherit',
+              background: 'transparent',
+              cursor: 'pointer'
+            },
+            onClick: (e) => launchers.get(sessionId)?.(e.currentTarget.getBoundingClientRect())
           },
-          onClick: (e) => launchers.get(sessionId)?.(e.currentTarget.getBoundingClientRect())
-        },
-        'AgentWeave'
+          'AgentWeave'
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'switch',
+            'aria-label': 'AgentWeave 回车提交',
+            'aria-checked': enabled,
+            title: '仅当前会话 · 回车预览或继续开发，Shift+Enter 换行',
+            style: {
+              cursor: 'pointer',
+              fontSize: 12,
+              padding: '3px 7px',
+              borderRadius: 10,
+              border: '1px solid #8886',
+              color: enabled ? 'white' : 'inherit',
+              background: enabled ? '#186951' : 'transparent'
+            },
+            onClick: (e) => {
+              const api = launchers.get(sessionId)
+              if (api) {
+                api.switch(!enabled, e.currentTarget)
+                enable(!enabled)
+              }
+            }
+          },
+          enabled ? '回车开' : '回车关'
+        )
       )
     }
     function Conversation({ sessionId, useInput, inputActions }) {
@@ -29,17 +64,24 @@ window.__ModuleLoader__.load({
     }
     function Task({ sessionId, input, inputActions }) {
       const box = React.useRef(null)
+      const [anchor, bind] = React.useState(null)
       const previewDraft = React.useRef(null)
       const [folded, fold] = React.useState(false)
       const [patch, showPatch] = React.useState('')
       const [pending, pendingOp] = React.useState('')
       const [state, set] = React.useState(null)
       const [models, list] = React.useState(null)
+      const [nativeModel, showNative] = React.useState('')
       const [routes, choose] = React.useState([])
       const [notice, tell] = React.useState('')
       const [busy, lock] = React.useState(false)
       const [opened, toggle] = React.useState(false)
       const [mode, change] = React.useState('project')
+      const [filename, rename] = React.useState('')
+      const [edited, edit] = React.useState(null)
+      const newDocument =
+        /(新建|创建|生成|写个|写一个|create|make)/i.test(input.draft) &&
+        /\.(txt|md)(?![a-z0-9])/i.test(input.draft)
       const [picker, pick] = React.useState(null)
       const [entry, selectEntry] = React.useState('')
       const [filter, search] = React.useState('')
@@ -58,7 +100,7 @@ window.__ModuleLoader__.load({
         if (!r.ok) throw Error()
         return r.json()
       }
-      async function run(op) {
+      async function run(op, requestedMode = mode) {
         if (busy) return
         lock(true)
         pendingOp(op)
@@ -67,7 +109,9 @@ window.__ModuleLoader__.load({
           if (op === 'models') {
             const m = await request(op)
             list(m.menu)
-            choose(m.selected ?? Array(4).fill(m.native ?? ''))
+            const current = m.menu.find((t) => t.binding === m.native)
+            showNative(current ? current.provider + ' / ' + current.model : '')
+            choose((old) => (old.length === 4 ? old : (m.selected ?? Array(4).fill(m.native ?? ''))))
             tell('')
           } else if (op === 'download') {
             const r = await request('download', {
@@ -96,20 +140,41 @@ window.__ModuleLoader__.load({
             tell(r.error || '')
             return
           } else if (op !== 'state') {
+            let selected = routes
+            if (op === 'preview' && !models) {
+              const m = await request('models')
+              list(m.menu)
+              selected = m.selected ?? Array(4).fill(m.native ?? '')
+              choose(selected)
+            }
+            if (
+              op === 'preview' &&
+              (requestedMode === 'native'
+                ? !selected[0]
+                : newDocument
+                  ? !selected[1]
+                  : selected.some((v) => !v))
+            ) {
+              tell('请点击 AgentWeave 选择阶段模型。')
+              return
+            }
             const r = await request(
               op,
               op === 'preview'
                 ? {
-                    mode,
+                    mode:
+                      newDocument && !opened && requestedMode !== 'native' ? 'project' : requestedMode,
                     task: input.draft,
-                    routes,
+                    routes: selected,
                     cwd: state.cwd,
-                    entry: state.entries && mode === 'project' ? entry : undefined
+                    entry: !newDocument && state.entries && mode === 'project' ? entry : undefined
                   }
                 : {
                     cwd: state.cwd,
                     base: state.current,
                     digest: state.digest,
+                    filename: op === 'rename' ? filename.trim() : undefined,
+                    value: op === 'revise' ? edited : undefined,
                     task: op === 'follow' ? input.draft : undefined
                   }
             )
@@ -118,6 +183,10 @@ window.__ModuleLoader__.load({
           let next = await request('state')
           if (next.refresh) next = await request('state')
           if (next.stamp !== state?.stamp) {
+            if (!next.refresh) {
+              rename(next.filename ?? '')
+              edit(null)
+            }
             if (!next.refresh) {
               showPatch('')
               fold(false)
@@ -140,6 +209,7 @@ window.__ModuleLoader__.load({
             previewDraft.current = null
           }
           if (outcome) tell(outcome.error || (next.stamp === state?.stamp ? outcome.message : '') || '')
+          if (next.handoff && next.status === '已交接') fold(true)
           if (!next.refresh) set(next)
           else tell('任务正在切换，请刷新核对进度。')
         } catch {
@@ -157,6 +227,7 @@ window.__ModuleLoader__.load({
           el.style.bottom = innerHeight - rect.top + 8 + 'px'
           el.togglePopover()
         }
+        open.switch = (enabled, button) => bind(enabled ? button : null)
         launchers.set(sessionId, open)
         run('state')
         return () => {
@@ -184,11 +255,50 @@ window.__ModuleLoader__.load({
         input.phase === 'plain' &&
         !input.attachmentIds.length &&
         !input.draft.trimStart().startsWith('/')
+      React.useLayoutEffect(() => {
+        if (!anchor) return
+        const key = (e) => {
+          if (
+            e.key !== 'Enter' ||
+            e.isComposing ||
+            e.keyCode === 229 ||
+            e.shiftKey ||
+            e.altKey ||
+            e.ctrlKey ||
+            e.metaKey ||
+            e.defaultPrevented
+          )
+            return
+          const editor = e.target.closest?.('[data-composer-input]')
+          if (
+            !editor ||
+            !anchor.isConnected ||
+            input.draft.trimStart().startsWith('/') ||
+            editor.getAttribute('aria-expanded') === 'true'
+          )
+            return
+          let owner = anchor.parentElement
+          while (owner && !owner.contains(editor)) owner = owner.parentElement
+          if (!owner || owner.querySelectorAll('[data-composer-input]').length !== 1) return
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          if (e.repeat || busy) return
+          fold(false)
+          if (!plain || !input.draft.trim())
+            return tell('请输入纯文本需求。附件请关闭回车开关后使用 DSH 发送。')
+          if (!ready || !state.cwd) return tell('请先核对当前任务或打开本机工作区。')
+          run(mode !== 'native' && state.follow && !opened && !newDocument ? 'follow' : 'preview')
+        }
+        document.addEventListener('keydown', key, true)
+        return () => document.removeEventListener('keydown', key, true)
+      })
       return h(
         React.Fragment,
         null,
         !opened &&
-          ((state && state.phase !== 'idle' && !state.entries) || notice) &&
+          ((state && state.phase !== 'idle' && !state.entries) ||
+            notice ||
+            (state?.entries && anchor)) &&
           h(
             'section',
             {
@@ -210,6 +320,7 @@ window.__ModuleLoader__.load({
               'div',
               { style: { display: 'flex', alignItems: 'center', gap: 8 } },
               h('strong', null, 'AgentWeave'),
+              state?.restored && h('span', null, '已恢复上次版本'),
               h(
                 'span',
                 { 'aria-live': 'polite' },
@@ -269,16 +380,121 @@ window.__ModuleLoader__.load({
                       margin: '6px 0'
                     }
                   },
-                  !patch && state?.detail,
+                  !patch && edited === null && state?.detail,
+                  edited !== null &&
+                    h('textarea', {
+                      'aria-label': '编辑待确认内容',
+                      value: edited,
+                      disabled: busy,
+                      style: {
+                        ...style,
+                        width: '100%',
+                        height: '19vh',
+                        resize: 'vertical',
+                        cursor: 'text',
+                        boxSizing: 'border-box'
+                      },
+                      onChange: (e) => edit(e.target.value)
+                    }),
+                  state?.entries &&
+                    h(
+                      'div',
+                      null,
+                      '未能确定 JS/TS 入口。可在 AgentWeave 选择文件，或使用 DSH 原生工具处理其他工程。'
+                    ),
                   notice && notice !== state?.detail && h('div', { role: 'status' }, notice),
                   patch && h('pre', { style: { whiteSpace: 'pre-wrap' } }, patch)
                 ),
                 h(
                   'div',
                   { style: { display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' } },
-                  state?.phase === 'preview' && button('开始规划 · 可能计费', 'start'),
-                  state?.phase === 'approval' && button('批准开发 · 可能计费', 'approve'),
-                  state?.phase === 'approval' && button('拒绝', 'reject'),
+                  state?.editable &&
+                    edited === null &&
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style,
+                        disabled: busy || (!!state.filename && filename !== state.filename),
+                        onClick: () => edit(state.editable)
+                      },
+                      state.handoff ? '编辑交接内容' : '编辑正文'
+                    ),
+                  edited !== null && button('保存预览', 'revise', !edited.trim()),
+                  edited !== null &&
+                    h(
+                      'button',
+                      { type: 'button', style, disabled: busy, onClick: () => edit(null) },
+                      '放弃编辑'
+                    ),
+                  state?.filename &&
+                    edited === null &&
+                    h(
+                      'div',
+                      { style: { display: 'flex', width: '100%', gap: 6, alignItems: 'center' } },
+                      h('label', null, '文件名'),
+                      h('input', {
+                        'aria-label': '新文件名',
+                        style: { ...style, flex: 1, minWidth: 0, cursor: 'text' },
+                        value: filename,
+                        disabled: busy,
+                        onChange: (e) => rename(e.target.value),
+                        onKeyDown: (e) => {
+                          if (
+                            e.key === 'Enter' &&
+                            !e.nativeEvent.isComposing &&
+                            filename.trim() &&
+                            filename !== state.filename
+                          ) {
+                            e.preventDefault()
+                            run('rename')
+                          }
+                        }
+                      }),
+                      filename !== state.filename && button('更新预览', 'rename', !filename.trim())
+                    ),
+                  state?.phase === 'preview' &&
+                    button(state.document ? '生成文档 · 可能计费' : '开始规划 · 可能计费', 'start'),
+                  state?.phase === 'approval' &&
+                    button(
+                      state.document
+                        ? '确认创建文件'
+                        : state.handoff
+                          ? '批准交给 DSH · 可能计费'
+                          : '批准开发 · 可能计费',
+                      'approve',
+                      edited !== null || (state.filename && state.filename !== filename)
+                    ),
+                  state?.phase === 'approval' &&
+                    button('拒绝', state.document || state.handoff ? 'cancel' : 'reject'),
+                  (state?.document || state?.handoff) &&
+                    state.phase === 'finished' &&
+                    button('完成', 'cancel'),
+                  state?.entries &&
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style,
+                        disabled: busy || !plain || !input.draft.trim(),
+                        onClick: () => {
+                          change('native')
+                          run('preview', 'native')
+                        }
+                      },
+                      '规划通用工程'
+                    ),
+                  state?.entries &&
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style,
+                        disabled: !plain || !input.draft.trim(),
+                        onClick: () => inputActions.submit()
+                      },
+                      '交给 DSH 当前模型'
+                    ),
                   (['preview', 'running'].includes(state?.phase) || state?.digest) &&
                     button('取消任务', 'cancel'),
                   state?.canApply && button(patch ? '返回结果' : '查看差异', 'diff'),
@@ -331,9 +547,10 @@ window.__ModuleLoader__.load({
               null,
               h(
                 'div',
-                { style: { display: 'flex', gap: 5, marginTop: 8 } },
+                { style: { display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 8 } },
                 [
                   ['project', '当前工程'],
+                  ['native', '通用工程'],
                   ['site', '当前网页'],
                   ['web', '新建网页']
                 ].map(([id, label]) =>
@@ -359,7 +576,40 @@ window.__ModuleLoader__.load({
                   )
                 )
               ),
+              mode === 'native' &&
+                h(
+                  'div',
+                  null,
+                  '不限语言和文件类型。规划模型只接收需求，批准后由 DSH 当前模型检查工作区、使用原生工具并验收。',
+                  h(
+                    'div',
+                    { style: { fontWeight: 600, marginTop: 8 } },
+                    nativeModel
+                      ? '执行 · ' + nativeModel
+                      : '请在 DSH 输入框右侧选择执行模型，再打开这里。'
+                  )
+                ),
               mode === 'web' && h('div', null, '生成独立网页，可试玩和下载，不覆盖工作区。'),
+              mode === 'project' &&
+                h(
+                  'div',
+                  null,
+                  '新建 TXT、Markdown 或修改 JS/TS。其他项目可选「通用工程」，也可跳过规划直接发送。'
+                ),
+              mode === 'project' &&
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    style,
+                    disabled: !plain || !input.draft.trim() || busy,
+                    onClick: () => {
+                      box.current.hidePopover()
+                      inputActions.submit()
+                    }
+                  },
+                  '交给 DSH 当前模型'
+                ),
               mode === 'project' &&
                 state.entries &&
                 h(
@@ -409,7 +659,7 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, margin: '10px 0' } },
-                stages.map((label, i) =>
+                (mode === 'native' ? stages.slice(0, 1) : stages).map((label, i) =>
                   h(
                     'label',
                     { key: i, style: { minWidth: 0 } },
@@ -492,7 +742,12 @@ window.__ModuleLoader__.load({
                 !state.cwd ||
                   !plain ||
                   !input.draft.trim() ||
-                  routes.some((v) => !models.some((m) => m.binding === v))
+                  (mode === 'native'
+                    ? [routes[0]]
+                    : mode === 'project' && newDocument
+                      ? [routes[1]]
+                      : routes
+                  ).some((v) => !models.some((m) => m.binding === v))
               )
             ),
           h(
@@ -501,9 +756,20 @@ window.__ModuleLoader__.load({
             state?.detail || notice
           ),
           state?.detail && notice && notice !== state.detail && h('div', null, notice),
-          state?.phase === 'preview' && button('开始规划 · 可能计费', 'start'),
-          state?.phase === 'approval' && button('批准开发 · 可能计费', 'approve'),
-          state?.phase === 'approval' && button('拒绝', 'reject'),
+          state?.phase === 'preview' &&
+            button(state.document ? '生成文档 · 可能计费' : '开始规划 · 可能计费', 'start'),
+          state?.phase === 'approval' &&
+            !state.document &&
+            edited === null &&
+            button(state.handoff ? '批准交给 DSH · 可能计费' : '批准开发 · 可能计费', 'approve'),
+          state?.filename &&
+            h(
+              'button',
+              { type: 'button', style, onClick: () => box.current.hidePopover() },
+              '返回对话核对文件名'
+            ),
+          state?.phase === 'approval' &&
+            button('拒绝', state.document || state.handoff ? 'cancel' : 'reject'),
           ['preview', 'running'].includes(state?.phase) && button('取消任务', 'cancel'),
           button('刷新进度', 'state')
         )
@@ -598,8 +864,37 @@ window.__ModuleLoader__.load({
       )
     }
     return {
-      inject: ['slots', 'sidebarRightTabs'],
+      inject: ['slots', 'sidebarRightTabs', 'uiConversation'],
       apply(ctx) {
+        ctx.uiConversation.events.register({
+          kind: 'agentweave-command-input',
+          target: 'chat',
+          match: (e) =>
+            e.type === 'command/run' &&
+            e.data.name === 'weave' &&
+            e.data.commandId.startsWith('aw-input-')
+              ? { id: e.data.commandId, role: 'start' }
+              : null,
+          start: (_, m) => m.event,
+          update: (c) => c.state,
+          buildViewNode: (c) =>
+            c.state
+              ? {
+                  key: c.key,
+                  id: c.id,
+                  kind: 'command-input',
+                  target: 'chat',
+                  anchorSeq: c.state.seq - 0.1,
+                  visibility: 'visible',
+                  location: c.start?.location ?? { kind: 'unresolved' },
+                  data: {
+                    commandId: c.id,
+                    text: 'AgentWeave · ' + c.state.data.args,
+                    time: c.state.time
+                  }
+                }
+              : null
+        })
         const dock = 'conversation.input.dock'
         ctx.effect(
           () =>

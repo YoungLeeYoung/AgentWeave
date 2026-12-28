@@ -299,6 +299,87 @@ export function desktop(llm, config) {
   const editModes = new Map()
   const jobs = new Map(),
     menus = new Map()
+  // DSH log-only command entries stay outside future model prompts.
+  const resumes = new WeakMap()
+  const documents = new Map()
+  const handoffTools = () => import(pathToFileURL(join(root, '../src/agent-handoff.mjs')).href)
+  const documentTools = () => import(pathToFileURL(join(root, '../src/document-workspace.mjs')).href)
+  function journal(session, dir) {
+    const key = createHash('sha256')
+      .update(JSON.stringify([session.id, dir]))
+      .digest('hex')
+      .slice(0, 24)
+    const prefix = 'aw-' + key + '-'
+    return {
+      prefix,
+      record(text, run, action) {
+        if (!session.append) return
+        const commandId = action
+          ? 'aw-input-' + randomUUID()
+          : prefix + (run ?? 'event') + '-' + randomUUID()
+        try {
+          session.append('command/run', {
+            commandId,
+            name: 'weave',
+            ...(action ? { args: action } : {}),
+            source: { kind: 'user' }
+          })
+          session.append('command/done', { commandId, kind: 'success', text: 'AgentWeave · ' + text })
+        } catch {
+          /* Recording must never retry an action. */
+        }
+      }
+    }
+  }
+  async function restore(agent, dir, live) {
+    const session = agent.session,
+      id = session.id
+    if (!dir || !session.readEvents || jobs.has(id)) return
+    const { prefix } = journal(session, dir)
+    const start = session.inheritedEventCount ?? 0
+    let end = session.firstLiveSeq
+    let marker
+    do {
+      const from = Number.isInteger(end) ? Math.max(start, end - 256) : start
+      const events = await session.readEvents(from, end)
+      marker = events.findLast(
+        (e) =>
+          e.type === 'command/done' &&
+          e.data.commandId?.startsWith(prefix) &&
+          uuid.test(e.data.commandId.slice(prefix.length, prefix.length + 36))
+      )
+      end = from
+    } while (!marker && end > start && live())
+    if (!marker) return
+    const run = marker.data.commandId.slice(prefix.length, prefix.length + 36)
+    const report = JSON.parse(await local(join(root, run, 'report.json'), 1000000))
+    if (report.id !== run || !report.ended || !['passed', 'needs_review'].includes(report.status)) return
+    const web = report.project === 'web-app'
+    let folder
+    if (!web) {
+      if (!/^work-[a-f0-9-]{36}\.json$/.test(report.project)) return
+      const contract = JSON.parse(await local(join(root, 'tasks', report.project), 1000000))
+      if (contract.root !== dir) return
+      folder = await openFolder(dir)
+    }
+    const menu = await catalog(llm)
+    const targets = sequence.map((stage) =>
+      menu.find((t) => t.binding === report.spec.routes[stage]?.binding)
+    )
+    if (!live() || jobs.has(id) || config.currentDirectory(session) !== dir) return
+    if (web) sites.set(id, run.slice(0, 8))
+    else folders.set(id, { ...folder, current: run.slice(0, 8) })
+    if (targets.every(Boolean)) selections.set(id, targets)
+    jobs.set(id, {
+      id: run,
+      code: randomUUID().slice(0, 8),
+      closed: true,
+      done: report.status,
+      web,
+      directory: dir,
+      restored: true
+    })
+  }
   // Return a ready plan or final result in the same command when possible.
   // Timing out here only ends the UI wait, never the underlying job.
   async function nextUpdate(session, job) {
@@ -1532,6 +1613,7 @@ export function desktop(llm, config) {
       const repairRounds = caps[2] ? (webRounds.get(session) ?? 2) : 0
       const webCalls = (reviewFix ? 0 : 3) + 2 * repairRounds
       const job = { code, child, abort: new AbortController(), count: 0, stage: '预检', repairs: 0 }
+      job.record = jobs.get(session)?.record
       jobs.set(session, job)
       return new Promise((finish) => {
         const resolve = (text) => {
@@ -1688,6 +1770,7 @@ export function desktop(llm, config) {
             return
           }
           if (m.type === 'delivery') {
+            job.record?.('复测通过 · 等待确认写入 ' + m.changes.map((f) => clean(f)).join('、'))
             timer.refresh()
             job.deliveryRoot = m.directory
             job.deliveryRun = m.id
@@ -1705,6 +1788,7 @@ export function desktop(llm, config) {
             return
           }
           if (m.type === 'applied') {
+            job.record?.('已写入本机并复核 · ' + m.checks + ' 项通过 · ' + m.id.slice(0, 8), m.id)
             job.done = 'applied'
             job.id = m.id
             job.receipt =
@@ -1881,6 +1965,7 @@ export function desktop(llm, config) {
             job.id = m.id
             if (retryTargets) selections.set(session, retryTargets)
           } else if (m.type === 'approval') {
+            job.record?.('等待审批 · ' + (m.steps ?? []).map((s) => clean(s, 120)).join(' / '))
             job.steps = m.steps
             job.checks = m.checks
             job.locked = m.locked
@@ -1890,6 +1975,15 @@ export function desktop(llm, config) {
             notify(job)
             job.stage = '等待审批'
           } else if (m.type === 'done') {
+            const resumable = job.id && ['passed', 'needs_review'].includes(m.status)
+            job.record?.(
+              '任务' +
+                (states[m.status] ?? m.status) +
+                ' · ' +
+                (job.id?.slice(0, 8) ?? code) +
+                (m.checks ? ' · 验收 ' + m.checks : ''),
+              resumable ? job.id : undefined
+            )
             job.done = m.status
             if (job.web && job.id && ['passed', 'needs_review'].includes(m.status))
               sites.set(session, job.id.slice(0, 8))
@@ -1935,6 +2029,9 @@ export function desktop(llm, config) {
               job.lastStage = i
               if (i === 2) job.repairs++
               job.stage = stages[m.stage]
+              job.record?.(
+                job.stage + ' · ' + clean(targets[i].provider) + ' / ' + clean(targets[i].model)
+              )
               job.count++
               const value = await generate(
                 llm,
@@ -2155,6 +2252,7 @@ export function desktop(llm, config) {
       return '已提交取消。已发出的 API 请求仍可能计费。'
     }
     if (cmd === 'start' && j.preview && !j.started) {
+      j.record?.('任务已启动', undefined, j.web ? '开始网页开发' : '开始工程开发')
       j.started = true
       clearTimeout(j.timer)
       j.stage = j.reviewOnly ? '本地复测' : '规划'
@@ -2164,6 +2262,7 @@ export function desktop(llm, config) {
     if (j.waiting && ['approve', 'reject'].includes(cmd)) {
       j.waiting = false
       j.approved = cmd === 'approve'
+      j.record?.(j.approved ? '已批准开发' : '已拒绝开发')
       j.stage = j.approved ? '编程' : '拒绝中'
       const value = j.approved && j.checks ? { cases: j.checks.slice(j.locked) } : j.approved
       j.child.send({ type: 'answer', value }, () => {})
@@ -2176,6 +2275,8 @@ export function desktop(llm, config) {
       ![
         'state',
         'models',
+        'rename',
+        'revise',
         'preview',
         'start',
         'approve',
@@ -2190,7 +2291,203 @@ export function desktop(llm, config) {
     )
       return { error: '不支持的操作。' }
     const cwd = () => config.currentDirectory?.(agent.session)
+    if (data.op === 'state' && agent.session && !resumes.has(agent.session))
+      resumes.set(
+        agent.session,
+        restore(agent, cwd(), live).catch(() => {})
+      )
+    if (agent.session) await resumes.get(agent.session)
+    const record = agent.session ? journal(agent.session, cwd()).record : undefined
     const prior = jobs.get(id)
+    if (prior && !prior.record) prior.record = record
+    let doc = documents.get(id)
+    if (
+      doc?.phase === 'finished' &&
+      data.op === 'preview' &&
+      data.stamp === doc.stamp &&
+      data.cwd === doc.root
+    ) {
+      documents.delete(id)
+      doc = undefined
+      data = { ...data, stamp: revision(prior) }
+    }
+    if (doc && data.op !== 'models') {
+      const valid = () =>
+        live() && cwd() === doc.root && jobs.get(id) === prior && documents.get(id) === doc
+      if (data.op === 'state')
+        return {
+          phase: doc.phase,
+          stamp: doc.stamp,
+          status: doc.status,
+          cwd: doc.root,
+          history: [],
+          detail: doc.detail,
+          editable: doc.phase === 'approval' ? (doc.executor ? doc.message : doc.content) : undefined,
+          filename: doc.phase === 'approval' ? doc.name : undefined,
+          handoff: !!doc.executor,
+          document: !doc.executor
+        }
+      if (!valid() || data.stamp !== doc.stamp || data.cwd !== doc.root)
+        return { error: '会话或目录已变化，请重新核对。' }
+      if (data.op === 'cancel' && doc.phase !== 'running') {
+        documents.delete(id)
+        if (doc.phase !== 'finished')
+          record?.(doc.executor ? '已取消通用工程交接' : '已取消文档任务，未写入')
+        return {}
+      }
+      if (data.op === 'revise' && doc.phase === 'approval') {
+        const value = data.value
+        if (
+          typeof value !== 'string' ||
+          !value.trim() ||
+          value.includes('\0') ||
+          value.length > (doc.executor ? 12000 : 32000)
+        )
+          return { error: '内容为空、过长或包含无效字符，请检查。' }
+        if (doc.executor && value.trimStart().startsWith('/'))
+          return { error: '通用工程只接收文字需求。' }
+        const key = doc.executor ? 'message' : 'content'
+        doc.detail = doc.detail.slice(0, -doc[key].length) + value
+        doc[key] = value
+        doc.stamp = randomUUID()
+        doc.expires = Date.now() + 300000
+        return {}
+      }
+      if (doc.executor) {
+        const { advanceHandoff } = await handoffTools()
+        const sameSession = () => {
+          const selected = agent.model?.current?.()
+          return (
+            valid() &&
+            agent.status === 'idle' &&
+            selected?.model === doc.executor.model &&
+            selected?.provider === doc.executor.provider
+          )
+        }
+        if (!sameSession() || doc.stamp !== data.stamp)
+          return { error: '请等待 DSH 空闲并核对原会话的执行模型。' }
+        return advanceHandoff(doc, data.op, {
+          valid: sameSession,
+          revision: randomUUID,
+          record,
+          plan: async (request) =>
+            (
+              await generate(
+                llm,
+                doc.target,
+                { ...request, maxTokens: 'auto' },
+                id,
+                new AbortController().signal
+              )
+            ).content,
+          send: (message) => config.submitNative(id, message)
+        })
+      }
+      const reviewName = async (requested) => {
+        const { suggestDocument } = await documentTools()
+        const name = await suggestDocument(doc.root, requested, doc.ext)
+        if (!valid()) throw Error('stale')
+        doc.expires = Date.now() + 300000
+        doc.name = name
+        doc.phase = 'approval'
+        doc.status = '核对新文件'
+        doc.stamp = randomUUID()
+        doc.detail =
+          (requested === name
+            ? ''
+            : requested + ' 已存在，未覆盖。建议使用 ' + name + '，请重新确认。\n') +
+          '请在 5 分钟内核对文件名和正文。\n' +
+          join(doc.root, name) +
+          '\n\n' +
+          doc.content
+        record?.('待确认创建 ' + name + ' · ' + doc.content.length + ' 字符')
+      }
+      if (data.op === 'rename' && doc.phase === 'approval') {
+        doc.phase = 'running'
+        doc.stamp = randomUUID()
+        try {
+          await reviewName(data.filename)
+          return {}
+        } catch {
+          doc.phase = 'approval'
+          return { error: '文件名无效，请使用当前目录下的 ' + doc.ext + ' 文件名，不能包含路径。' }
+        }
+      }
+      if (data.op === 'start' && doc.phase === 'preview') {
+        doc.phase = 'running'
+        doc.status = '生成文档'
+        doc.stamp = randomUUID()
+        record?.(
+          '生成文档 · ' + clean(doc.target.provider) + ' / ' + clean(doc.target.model),
+          undefined,
+          '新建 ' + doc.ext + ' 文档'
+        )
+        try {
+          const output = await generate(
+            llm,
+            doc.target,
+            {
+              maxTokens: 'auto',
+              ...(await documentTools()).documentPrompt(doc.task, doc.ext, doc.requested)
+            },
+            id,
+            new AbortController().signal
+          )
+          const { name, content } = JSON.parse(output.content)
+          if (
+            !valid() ||
+            typeof content !== 'string' ||
+            !content.trim() ||
+            content.length > 32000 ||
+            content.includes('\0')
+          )
+            throw Error()
+          doc.content = content
+          await reviewName(doc.requested ?? name)
+        } catch {
+          doc.phase = 'finished'
+          doc.status = '未写入'
+          doc.detail = '文档生成未完成或格式不符合要求，未写入文件。'
+          record?.(doc.detail)
+        }
+        doc.stamp = randomUUID()
+        return {}
+      }
+      if (data.op === 'approve' && doc.phase === 'approval') {
+        doc.phase = 'running'
+        doc.stamp = randomUUID()
+        try {
+          if (Date.now() > doc.expires) {
+            await reviewName(doc.name)
+            return { error: '审批已过期，请再次核对。' }
+          }
+          if ((await checkedDirectory(doc.root)) !== doc.root) throw Error()
+          const file = await (
+            await documentTools()
+          ).createDocument(doc.root, doc.name, doc.ext, doc.content, valid)
+          doc.status = '已写入'
+          doc.detail = file + '\n已核对文件内容。'
+          record?.('已批准并创建 ' + doc.name + ' · 内容核对通过')
+        } catch (e) {
+          if (e.code === 'EEXIST') {
+            try {
+              await reviewName(doc.name)
+              return {}
+            } catch {
+              doc.phase = 'approval'
+              return { error: '同名文件已存在，未覆盖。请修改文件名。' }
+            }
+          }
+          doc.status = '写入未确认'
+          doc.detail = '无法确认写入，请先检查目标文件。'
+          record?.(doc.detail)
+        }
+        doc.phase = 'finished'
+        doc.stamp = randomUUID()
+        return {}
+      }
+      return { error: '请核对当前文档任务状态。' }
+    }
     const folder = folders.get(id)
     const current = sites.get(id) ?? folder?.current
     const matching = (job) =>
@@ -2246,12 +2543,94 @@ export function desktop(llm, config) {
       return { message: await dispatch(id, 'cancel ' + prior.code) }
     if (
       data.op === 'preview' &&
-      (!['project', 'site', 'web'].includes(data.mode) ||
+      (!['project', 'site', 'web', 'native'].includes(data.mode) ||
         !data.cwd ||
         data.cwd !== cwd() ||
         typeof data.task !== 'string')
     )
       return { error: '请重新核对当前本机工作区。' }
+    if (data.op === 'preview' && data.mode === 'project' && !data.entry) {
+      const { projectRoute } = await handoffTools()
+      if (projectRoute(data.task) === 'native') data = { ...data, mode: 'native' }
+    }
+    if (data.op === 'preview' && data.mode === 'native') {
+      if (
+        !['idle', 'finished'].includes(panelPhase(prior)) ||
+        data.stamp !== revision(prior) ||
+        !data.task.trim() ||
+        data.task.length > 3000
+      )
+        return { error: '请核对任务状态，需求限 1 至 3000 字。' }
+      if (!config.submitNative || config.nativeReady?.() === false)
+        return { error: '此宿主未提供原生会话交接接口。' }
+      if (agent.status !== 'idle') return { error: '请先等待 DSH 会话空闲。' }
+      const { createHandoff } = await handoffTools()
+      const menu = await catalog(llm)
+      const planner = menu.find((t) => t.binding === data.routes?.[0])
+      const selected = agent.model?.current?.()
+      const executor = menu.find((t) => t.provider === selected?.provider && t.model === selected?.model)
+      if (!executor) return { error: '请先在 DSH 输入框右侧选择执行模型。' }
+      if (!planner || !(await inspectRoutes(llm, [planner, executor], ['auto', 'auto'])).ready)
+        return { error: '请核对规划模型和 DSH 当前模型是否可用。' }
+      const workspace = await checkedDirectory(data.cwd)
+      if (!live() || workspace !== cwd() || jobs.get(id) !== prior || documents.has(id))
+        return { error: '工作区已变化。' }
+      documents.set(id, {
+        ...createHandoff({ task: data.task, workspace, planner, executor }),
+        stamp: randomUUID()
+      })
+      return {}
+    }
+    const ext =
+      typeof data.task === 'string' && data.task.match(/\.(txt|md)(?![a-z0-9])/i)?.[0].toLowerCase()
+    if (
+      data.op === 'preview' &&
+      data.mode === 'project' &&
+      ext &&
+      !data.entry &&
+      !/\.[cm]?[jt]sx?\b/i.test(data.task)
+    ) {
+      if (
+        !['idle', 'finished'].includes(panelPhase(prior)) ||
+        data.stamp !== revision(prior) ||
+        data.task.length > 3000
+      )
+        return { error: '请先核对任务状态及需求长度。' }
+      const target = (await catalog(llm)).find((t) => t.binding === data.routes?.[1])
+      if (!target || !(await inspectRoutes(llm, [target], ['auto'])).ready)
+        return { error: '请重新选择编程模型。' }
+      const dir = await checkedDirectory(data.cwd)
+      if (!live() || dir !== cwd() || jobs.get(id) !== prior || documents.has(id))
+        return { error: '工作区已变化。' }
+      let requested
+      try {
+        requested = (await documentTools()).requestedName(data.task, ext)
+      } catch {
+        return { error: '请使用当前目录下的有效文件名。' }
+      }
+      documents.set(id, {
+        requested,
+        root: dir,
+        ext,
+        target,
+        task: data.task,
+        phase: 'preview',
+        stamp: randomUUID(),
+        status: '文档预览',
+        detail:
+          '在 ' +
+          dir +
+          ' 新建一个 ' +
+          (requested ?? ext) +
+          ' 文件，不覆盖已有文件。\n编程模型 ' +
+          clean(target.provider) +
+          ' / ' +
+          clean(target.model) +
+          ' · 仅发送需求，生成后核对文件名与正文。\n' +
+          data.task
+      })
+      return {}
+    }
     const result = await panelAction(
       id,
       agent,
@@ -2269,6 +2648,7 @@ export function desktop(llm, config) {
     if (data.op === 'state') {
       result.cwd = cwd()
       const job = jobs.get(id)
+      if (job?.restored) result.restored = true
       if (prior !== job || result.refresh) return { refresh: true }
       result.follow = matching(job)
       result.canApply = result.follow && !job.web && job.done === 'passed'
@@ -2286,7 +2666,7 @@ export function desktop(llm, config) {
           .split('\n')
           .filter((line) => !/^(继续修改|显示补丁|预检写入|上版 ).*\/weave /.test(line))
           .join('\n')
-      if (job?.cancelled) result.status = '已取消'
+      if (job?.cancelled) result.status = job.closed ? '已取消' : '正在取消'
       if (job?.clarified && folder && job.sourceFolder === folder && folder.root === result.cwd) {
         result.entries = [
           ...new Set([...job.suggestions.filter((f) => folder.files.includes(f)), ...folder.files])
@@ -2941,8 +3321,25 @@ async function formatRuns(root, runs, arg, byId, pair, code, diff, lineage) {
 }
 export function apply(ctx, config) {
   let shortcut = false
+  let controller
+  ctx.inject?.(['sessionController'], (scope) => {
+    scope.effect(() => {
+      controller = scope.sessionController
+      return () => {
+        controller = undefined
+      }
+    })
+  })
   const dispatch = desktop(ctx.llm, {
     ...config,
+    nativeReady: () => typeof controller?.prompt === 'function',
+    submitNative(sessionId, text) {
+      if (!controller) throw Error('session_unavailable')
+      return controller.prompt(
+        { sessionId, requestId: randomUUID(), mode: 'queue', content: [{ type: 'text', text }] },
+        new AbortController().signal
+      )
+    },
     shortcut: () => shortcut,
     currentDirectory(session) {
       if (!session || !ctx.workingDirectory || ctx.workingDirectory.host(session)) return
@@ -2981,7 +3378,7 @@ export function apply(ctx, config) {
               req.setEncoding('utf8')
               for await (const chunk of req) {
                 raw += chunk
-                if (raw.length > 32768) return deny(413)
+                if (raw.length > 196608) return deny(413)
               }
               const live = () => scope.agents.get(id) === agent
               if (!live()) return deny(409)
