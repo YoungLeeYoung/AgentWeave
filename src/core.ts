@@ -1,3 +1,6 @@
+import { createFlowContext } from './flow-context.ts'
+import type { TaskContextV1, HandoffV1, AgentRef } from './task-context.ts'
+
 export type Stage = 'plan' | 'build' | 'repair' | 'review'
 export type Route = { platform: string; binding: string }
 export type Target = Route & { provider: string; model: string }
@@ -34,13 +37,15 @@ export type ResponseReceipt = {
   usage?: { input?: number; output?: number }
 }
 export interface Adapter {
+  handoffVersion?: 1
   catalog(): Target[]
   execute(
     stage: Stage,
     target: Target,
     input: unknown,
     signal: AbortSignal,
-    receive?: (receipt: ResponseReceipt) => void
+    receive?: (receipt: ResponseReceipt) => void,
+    verify?: (received: unknown) => HandoffV1
   ): Promise<ResponseReceipt & { output: any }>
 }
 export interface Workspace {
@@ -49,6 +54,10 @@ export interface Workspace {
   changedFiles?(): string[]
 }
 export interface TaskDefinition {
+  taskId?: string
+  agentFor?: (stage: Stage, target: Target) => AgentRef | null
+  checksDigest?: () => string
+  constraints?: TaskContextV1['constraints']
   repairAfterReview?: boolean
   initialReview?: string
   proposalOnly?: boolean
@@ -132,6 +141,7 @@ export async function runFlow(
   const { spec } = run
   const targets = resolve(spec, agent, definition.repairAfterReview)
   const token = run.id
+  let contextFlow: ReturnType<typeof createFlowContext> | undefined
   let event: any
   function start(stage: string, target?: Target) {
     signal.throwIfAborted()
@@ -140,12 +150,15 @@ export async function runFlow(
     store.save(run)
   }
   function end(state: string) {
+    if (event.target) contextFlow?.settle(state)
     Object.assign(event, { state, ms: Date.now() - event.at })
     store.save(run)
   }
-  async function ask(stage: Stage, input: unknown) {
+  async function ask(stage: Stage, input: object) {
     if (run.events.filter((e) => e.target).length >= (spec.maxCalls ?? 4)) throw Error('budget')
     const target = targets.get(stage)!
+    const delivery = contextFlow?.prepare(stage, target, workspace.snapshot().version)
+    if (delivery) input = { ...input, handoff: delivery.packet }
     start(stage, target)
     const record = (receipt: ResponseReceipt) => {
       const {
@@ -171,7 +184,14 @@ export async function runFlow(
         selection
       })
     }
-    const result = await agent.execute(stage, { ...target }, structuredClone(input), signal, record)
+    const result = await agent.execute(
+      stage,
+      { ...target },
+      structuredClone(input),
+      signal,
+      record,
+      delivery?.verify
+    )
     signal.throwIfAborted()
     record(result)
     const { confirmed, observed } = result
@@ -190,6 +210,8 @@ export async function runFlow(
       !files.length
     )
       throw Error('empty contract')
+    if (agent.handoffVersion === 1)
+      contextFlow = createFlowContext(run, definition, workspace.snapshot().version, !!checkpoint)
     let plan = { goal: spec.task, files, criteria, questions: [], token, context }
     if (!checkpoint && targets.has('plan')) {
       if (definition.restoredSteps) start('restore')
@@ -206,6 +228,7 @@ export async function runFlow(
         throw Error('plan')
       definition.validatePlan?.(p)
       if (!criteria.length) throw Error('empty contract')
+      contextFlow?.plan(p.steps)
       if (definition.validatePlan) plan = { ...plan, ...{ steps: p.steps } }
       event.plan = {
         files: plan.files,
@@ -224,6 +247,7 @@ export async function runFlow(
         end(approved ? 'completed' : 'rejected')
         if (!approved) return 'rejected'
       }
+      contextFlow?.authorize()
     }
     const resumeReview = definition.initialReview !== undefined
     if (
@@ -256,6 +280,7 @@ export async function runFlow(
           files: workspace.changedFiles?.() ?? files,
           diff: previous === version ? 'unchanged' : i ? 'modified' : 'added'
         })
+        contextFlow?.written(version, event.files)
         end('completed')
       }
       start('check')
@@ -272,12 +297,14 @@ export async function runFlow(
       )
         throw Error('report')
       event.report = report
+      contextFlow?.checked(report)
       end(report.passed ? 'passed' : 'failed')
       let feedback: string | undefined
       if (report.passed) {
         if (!targets.has('review')) return 'passed'
         const v = await ask('review', { plan, snapshot, report })
         if (typeof v?.accepted !== 'boolean') throw Error('verdict')
+        contextFlow?.reviewed(v.accepted, v.reason)
         if (definition.validatePlan && typeof v.reason === 'string')
           event.reason = v.reason.slice(0, 300)
         const retry = !v.accepted && definition.repairAfterReview && i < spec.maxRepairs
@@ -351,7 +378,16 @@ export async function runFlow(
         'malformed_output',
         'model_unavailable',
         'policy',
-        'conflict'
+        'conflict',
+        'missing_artifact',
+        'artifact_conflict',
+        'approval_required',
+        'invalid_context',
+        'handoff_mismatch',
+        'checks_conflict',
+        'baseline_conflict',
+        'execution_conflict',
+        'missing_feedback'
       ]
       event.errorCode =
         error instanceof Error && known.includes(error.message) ? error.message : run.status
@@ -359,6 +395,7 @@ export async function runFlow(
     }
   }
   run.ended = Date.now()
+  contextFlow?.finish(run.status)
   store.save(run)
   return run
 }

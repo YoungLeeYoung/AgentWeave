@@ -175,6 +175,13 @@ test('TypeScript entry discovery, automatic readonly imports, compact repair and
   const adapter = inferenceAdapter(p, [target], async (_, prompt, schema, signal, stage) => {
     calls.push(stage)
     if (stage === 'repair') assert.match(prompt, /TS2322/)
+    const packet = JSON.parse(prompt.split('\n').at(-1))
+    if (stage !== 'plan') {
+      assert.equal(packet.authorization, 'user')
+      assert.deepEqual(packet.checks, ['旧接口', '用户确认的新接口'])
+      assert.deepEqual(packet.plan, ['增加 gross', '重新导出'])
+      assert.ok(prompt.includes('"name":"用户确认的新接口"'))
+    }
     const out = {
       plan: {
         steps: ['增加 gross', '重新导出'],
@@ -204,7 +211,13 @@ test('TypeScript entry discovery, automatic readonly imports, compact repair and
     root,
     p,
     'work-ts.json',
-    { save() {}, approve: async () => true },
+    {
+      save() {},
+      approve: async () => {
+        p.checks[1] = { ...p.checks[1], name: '用户确认的新接口' }
+        return true
+      }
+    },
     new AbortController(),
     adapter
   ).done
@@ -360,6 +373,10 @@ test('interrupted review rechecks the verified snapshot and calls only one revie
   const finished = await done
   assert.equal(finished.status, 'passed')
   assert.equal(finished.parent, failed.id)
+  const packet = JSON.parse(calls[0].prompt.split('\n').at(-1))
+  assert.equal(packet.authorization, 'review-only')
+  assert.equal(packet.plan, null)
+  assert.equal(packet.tests[0].outcome, 'passed')
   assert.deepEqual(
     calls.map((c) => c.stage),
     ['review']

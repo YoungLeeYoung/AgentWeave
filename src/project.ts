@@ -186,6 +186,7 @@ export function projectWorkspace(p: Project, folder: string, id: string) {
     unchanged,
     changedFiles: () => changed,
     definition: {
+      checksDigest: () => contractHash(p),
       files: p.write,
       criteria,
       proposeChecks: !!p.interactive,

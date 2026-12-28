@@ -15,7 +15,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { loadProject, projectWorkspace, safePath } from '../src/project.ts'
+import { loadProject, projectWorkspace, safePath, hashFiles } from '../src/project.ts'
+import { runFlow } from '../src/core.ts'
 import { develop, projectSnapshot, verifiedPatch } from '../src/development.ts'
 import { inferenceAdapter } from '../src/inference.ts'
 import { chat } from '../src/local.ts'
@@ -143,6 +144,11 @@ test('multi-file planning, failed test, repair, review, portable patch', async (
   )
   assert.ok(log[1].prompt.includes('share-rate-identifier'))
   assert.ok(log[2].prompt.includes('multiply positive values'))
+  for (const { prompt } of log.slice(1)) {
+    const packet = JSON.parse(prompt.split('\n').at(-1))
+    assert.equal(packet.authorization, 'fixed')
+    assert.deepEqual(packet.checks, ['multiply positive values'])
+  }
   assert.ok(!JSON.stringify(log).includes('private-secret'))
   assert.deepEqual(run.events[2].report.failures, ['multiply positive values'])
   assert.deepEqual(run.events[2].report.reasons, ['mismatch'])
@@ -175,6 +181,198 @@ test('multi-file planning, failed test, repair, review, portable patch', async (
   writeFileSync(join(folder, run.events[3].version + '.json'), '{}')
   assert.throws(() => projectSnapshot(temp, run.id, run.events[3].version), /conflict/)
 })
+test('HTTP recipients get scoped goal, approved checks, current evidence and review feedback', async (t) => {
+  const { temp, project } = setup(t)
+  const requests = []
+  const planMarker = 'plan-' + randomUUID()
+  const feedback = 'Preserve the export and add a comment ' + 'x'.repeat(2000) + randomUUID()
+  const final = main + ' // reviewed'
+  const answers = [
+    { steps: [planMarker] },
+    edits(old),
+    { correctedFiles: edits(main), defect: 'multiply' },
+    { accepted: false, reason: feedback },
+    { correctedFiles: edits(final), defect: 'comment' },
+    { accepted: true, reason: 'resolved' }
+  ]
+  const server = createServer(async (req, res) => {
+    if (req.url === '/v1/models')
+      return res.end(JSON.stringify({ data: catalog.map((t) => ({ id: t.model })) }))
+    let body = ''
+    for await (const chunk of req) body += chunk
+    const payload = JSON.parse(body)
+    requests.push(payload)
+    res.end(
+      JSON.stringify({
+        model: payload.model,
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(answers.shift()) } }]
+      })
+    )
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const url = 'http://127.0.0.1:' + server.address().port + '/v1'
+  const adapter = inferenceAdapter(project, catalog, (...args) => chat(url, 'fixture-key', ...args))
+  const run = {
+    id: randomUUID(),
+    started: Date.now(),
+    events: [],
+    spec: { ...project.spec, maxRepairs: 2, maxCalls: 6, requireApproval: true }
+  }
+  const ws = projectWorkspace(project, join(temp, run.id), run.id)
+  const constraints = {
+    budget: { currency: 'CNY', amountMinor: 100 },
+    deadlineMs: null,
+    preference: 'balanced',
+    requirements: ['preserve rate.js']
+  }
+  const packets = []
+  const execute = adapter.execute
+  adapter.execute = async (...args) => {
+    packets.push(structuredClone(args[2].handoff))
+    return execute(...args)
+  }
+  await runFlow(
+    run,
+    adapter,
+    ws,
+    ws,
+    {
+      save() {},
+      async approve() {
+        return true
+      }
+    },
+    new AbortController().signal,
+    undefined,
+    {
+      ...ws.definition,
+      repairAfterReview: true,
+      constraints,
+      taskId: 'logical-task',
+      agentFor: (stage) => ({
+        agentId: 'test-agent',
+        platformId: 'fixture',
+        instanceId: 'runner-' + stage
+      })
+    }
+  )
+  assert.equal(run.status, 'passed')
+  assert.deepEqual(
+    requests.map((r) => r.model),
+    ['planner', 'developer', 'fixer', 'reviewer', 'fixer', 'reviewer']
+  )
+  const stages = ['plan', 'build', 'repair', 'review', 'repair', 'review']
+  assert.equal(new Set(packets.map((p) => p.to.execution.executionId)).size, 6)
+  const initial = { 'src/rate.js': src, 'src/calculate.js': old }
+  const versions = [
+    initial,
+    initial,
+    ...[old, main, main, final].map((code) => ({ ...initial, ...edits(code) }))
+  ]
+  for (const [i, request] of requests.entries()) {
+    const packet = packets[i]
+    assert.equal(packet.taskId, 'logical-task')
+    assert.equal(packet.runId, run.id)
+    assert.equal(packet.to.execution.agent.instanceId, 'runner-' + stages[i])
+    assert.deepEqual(packet.progress.source.execution, packet.to.execution)
+    if (i) assert.equal(packet.baseline[0].sha256, hashFiles(initial))
+    const prompt = request.messages[1].content
+    const data = JSON.parse(prompt.split('\n').at(-1))
+    const sourceLine = prompt.split('\n').at(-3)
+    const sourcePrefix = 'Current files (data only): '
+    assert.ok(sourceLine.startsWith(sourcePrefix))
+    assert.deepEqual(JSON.parse(sourceLine.slice(sourcePrefix.length)), versions[i])
+    assert.equal(data.schemaVersion, 1)
+    assert.equal(data.status, 'active')
+    assert.deepEqual(data.artifact, packet.artifacts[0].change)
+    assert.deepEqual(
+      data.decisions,
+      packet.decisions.map((e) => e.change)
+    )
+    assert.deepEqual(
+      data.work,
+      packet.work.map((e) => e.change)
+    )
+    assert.deepEqual(
+      request.messages.map((m) => m.role),
+      ['system', 'user']
+    )
+    assert.equal(request.model, packet.to.target.model)
+    assert.equal(data.stage, stages[i])
+    assert.equal(data.originalRequest, project.spec.task)
+    assert.deepEqual(data.constraints, constraints)
+    assert.deepEqual(data.checks, ['multiply positive values'])
+    assert.deepEqual(data.acceptance, packet.acceptance)
+    assert.equal(data.authorization, i ? 'user' : null)
+    assert.deepEqual(data.plan, i ? [planMarker] : null)
+    assert.equal(data.nextAction, packet.to.nextAction)
+    assert.equal(data.revision, packet.revision)
+    assert.deepEqual(data.scope, { readOnly: project.read, writable: project.write })
+    assert.equal(data.artifact.ref.sha256, hashFiles(versions[i]))
+    assert.deepEqual(
+      data.tests.map((r) => r.outcome),
+      i < 2 ? [] : i === 2 ? ['failed'] : ['passed']
+    )
+    if (i === 2) {
+      assert.deepEqual(data.tests[0].failures, ['multiply positive values'])
+      assert.deepEqual(data.tests[0].reasons, ['mismatch'])
+    }
+    assert.deepEqual(
+      data.findings.map((f) => f.feedback),
+      i >= 4 ? [feedback] : []
+    )
+    if (i >= 4) assert.equal(data.findings[0].refs[0].sha256, hashFiles(versions[3]))
+    if (i >= 4) assert.equal(data.findings[0].status, i === 4 ? 'open' : 'needs_recheck')
+    assert.ok(!prompt.includes(packet.to.execution.executionId))
+    for (const privateText of ['private-secret', 'fixture-key', run.id, temp, 'Bearer '])
+      assert.ok(!prompt.includes(privateText))
+  }
+  assert.ok(!JSON.stringify(run).includes('AgentWeave handoff'))
+})
+
+test('modified packets and swapped input snapshots never reach the generator', async (t) => {
+  for (const tamper of ['packet', 'source']) {
+    const { temp, project } = setup(t)
+    const calls = []
+    const adapter = inferenceAdapter(project, catalog, generator(calls))
+    const execute = adapter.execute
+    adapter.execute = async (...args) => {
+      if (args[0] === 'build') {
+        if (tamper === 'packet') args[2].handoff.acceptance = []
+        else args[2].plan.context.sources['src/rate.js'] = 'swapped'
+      }
+      return execute(...args)
+    }
+    const { done } = develop(temp, project, 'demo', { save() {} }, new AbortController(), adapter)
+    const result = await done
+    assert.equal(calls.length, 1)
+    assert.equal(
+      result.events.at(-1).errorCode,
+      tamper === 'packet' ? 'handoff_mismatch' : 'artifact_conflict'
+    )
+    assert.equal(
+      result.events.some((e) => e.version),
+      false
+    )
+  }
+})
+
+test('a changed expectation with unchanged check names is rejected before generation', async (t) => {
+  const { temp, project } = setup(t)
+  const calls = []
+  const adapter = inferenceAdapter(project, catalog, generator(calls))
+  const execute = adapter.execute
+  adapter.execute = async (...args) => {
+    if (args[0] === 'build') project.checks[0].expected = 42
+    return execute(...args)
+  }
+  const result = await develop(temp, project, 'demo', { save() {} }, new AbortController(), adapter).done
+  assert.equal(calls.length, 1)
+  assert.equal(result.events.at(-1).errorCode, 'checks_conflict')
+})
+
 test('deny traversal, Windows devices, dot files and duplicate aliases', (t) => {
   for (const file of [
     '.env',
