@@ -13,6 +13,7 @@ import {
   readdirSync
 } from 'node:fs'
 import { desktop, openFolder } from '../dsh/weave.mjs'
+import { createDocument, suggestDocument } from '../src/document-workspace.mjs'
 
 function fixture(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'weave directory ')))
@@ -42,6 +43,13 @@ test('absolute temporary paths preserve project identity across save and load', 
         ).trim()
       : root
   const dir = join(base, 'source')
+  const name = await suggestDocument(dir, 'notes.txt', '.txt')
+  assert.equal(await createDocument(dir, name, '.txt', 'first', () => true), join(dir, name))
+  assert.equal(await suggestDocument(join(root, 'source'), name, '.txt'), 'notes-2.txt')
+  await assert.rejects(
+    createDocument(dir, name, '.txt', 'second', () => true),
+    { code: 'EEXIST' }
+  )
   const path = dir.split(sep).join('/')
   assert.deepEqual((await openFolder('"' + path + sep + '"')).files, ['one.js'])
   const cmd = desktop(service, { root: base })
@@ -70,6 +78,21 @@ test('linked directories cannot redirect project discovery or preset writes', as
   symlinkSync(dir, link, process.platform === 'win32' ? 'junction' : 'dir')
   await assert.rejects(openFolder(link))
   await assert.rejects(openFolder(join(link, 'nested')))
+  for (const bad of [
+    link,
+    join(link, 'nested'),
+    parse(root).root,
+    'relative',
+    dir + sep,
+    join(dir, 'one.js')
+  ]) {
+    await assert.rejects(suggestDocument(bad, 'notes.txt', '.txt'), /directory/)
+    await assert.rejects(
+      createDocument(bad, 'notes.txt', '.txt', 'blocked', () => true),
+      /directory/
+    )
+  }
+  assert.deepEqual(readdirSync(sub), [])
   const cmd = desktop(service, { root })
   await cmd('a', 'models')
   await cmd('a', 'use 1')

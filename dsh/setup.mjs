@@ -4,7 +4,14 @@ import { join, resolve } from 'node:path'
 import { readFileSync, writeFileSync, existsSync, renameSync, lstatSync, unlinkSync } from 'node:fs'
 import { randomUUID, createHash } from 'node:crypto'
 
-const source = readFileSync(new URL('./weave.mjs', import.meta.url))
+// The profile receives a standalone module, without the repository's relative imports.
+const directoryModule = readFileSync(new URL('../src/checked-directory.mjs', import.meta.url), 'utf8')
+const source = Buffer.from(
+  readFileSync(new URL('./weave.mjs', import.meta.url), 'utf8').replace(
+    "import { checkedDirectory } from '../src/checked-directory.mjs'",
+    () => directoryModule
+  )
+)
 const root = fileURLToPath(new URL('../.agentweave', import.meta.url))
 const start = '# BEGIN AgentWeave readonly'
 const end = '# END AgentWeave readonly'
@@ -51,6 +58,7 @@ export function setup(profile, action) {
     present &&
     lstatSync(plugin).isFile() &&
     [
+      'c424f7c4103277deca14c8a129407c12c9513df5c04ba799eaa68e328a7de4f5',
       '4c6b64c43c88bcb3f49cb527be5c9890257572adfc0ef7d15aadf8b1fad2393a',
       'c27510a91c6ed3d8d2e3c55a34d00fdbee0e0b50fe4910bb22217f2fd7900ba3',
       '1ba6c68241417d3261deb3866b5f7d6fe54669c647c33444feb44197afc99dfa',

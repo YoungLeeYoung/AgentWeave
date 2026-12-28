@@ -1,20 +1,11 @@
-import {
-  readdir,
-  readFile,
-  lstat,
-  realpath,
-  opendir,
-  mkdir,
-  writeFile,
-  unlink,
-  stat
-} from 'node:fs/promises'
-import { join, isAbsolute, resolve, parse, relative, sep } from 'node:path'
+import { readdir, readFile, lstat, opendir, mkdir, writeFile, unlink } from 'node:fs/promises'
+import { join, isAbsolute, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { fork } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { checkedDirectory } from '../src/checked-directory.mjs'
 const sequence = ['plan', 'build', 'repair', 'review']
 export function parseExample(data) {
   if (data.length > 7000) throw Error('size')
@@ -39,29 +30,6 @@ export function parseExample(data) {
   throw Error('syntax')
 }
 const presetName = /^[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,31}$/
-// Windows native realpath expands short names and drive aliases that realpathSync
-// (used by the project loader) retains. Never accept aliasing through a link.
-async function checkedDirectory(raw) {
-  const path = resolve(raw)
-  const drive = parse(path).root
-  if (path === drive || (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(raw)))
-    throw Error('directory')
-  let cursor = drive
-  for (const part of path.slice(drive.length).split(sep)) {
-    cursor = join(cursor, part)
-    const info = await lstat(cursor)
-    if (!info.isDirectory() || info.isSymbolicLink()) throw Error('directory')
-  }
-  const native = await realpath(path)
-  if (native === parse(native).root || /^[/\\]{2}/.test(native)) throw Error('directory')
-  if (relative(native, path)) {
-    if (process.platform !== 'win32') throw Error('directory')
-    const a = await stat(path, { bigint: true })
-    const b = await stat(native, { bigint: true })
-    if (!a.ino || a.dev !== b.dev || a.ino !== b.ino) throw Error('directory')
-  }
-  return path
-}
 async function presetDirectory(root) {
   await mkdir(root, { recursive: true })
   await checkedDirectory(root)

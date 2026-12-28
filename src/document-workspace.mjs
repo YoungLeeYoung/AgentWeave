@@ -1,5 +1,6 @@
-import { open, lstat, realpath } from 'node:fs/promises'
-import { join, resolve, relative, parse } from 'node:path'
+import { open, lstat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { checkedDirectory } from './checked-directory.mjs'
 
 // Adapters provide a verified, user-selected workspace. Model output never selects a directory.
 export function documentName(value, ext) {
@@ -45,15 +46,8 @@ export function documentPrompt(task, ext, name) {
 }
 
 async function checkRoot(root) {
-  if (
-    !root ||
-    resolve(root) !== root ||
-    parse(root).root === root ||
-    /^[/\\]{2}/.test(root) ||
-    relative(root, await realpath(root)) ||
-    !(await lstat(root)).isDirectory()
-  )
-    throw Error('directory')
+  if (!root || resolve(root) !== root || /^[/\\]{2}/.test(root)) throw Error('directory')
+  await checkedDirectory(root)
 }
 
 export async function suggestDocument(root, name, ext) {

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { apply, query } from '../dsh/weave.mjs'
 import { setup } from '../dsh/setup.mjs'
@@ -12,12 +13,14 @@ function temp(t) {
   t.after(() => rmSync(dir, { force: true, recursive: true }))
   return dir
 }
-test('desktop profile registration is idempotent and removable without disturbing other settings', (t) => {
+test('desktop profile registration is idempotent and removable without disturbing other settings', async (t) => {
   const dir = temp(t)
   const file = join(dir, 'cordis.patch.yml')
   const original = '- id: ui-chat\r\n  disabled: false'
   writeFileSync(file, original)
   setup(dir, 'install')
+  const plugin = await import(pathToFileURL(join(dir, 'agentweave-readonly.mjs')).href)
+  assert.equal((await plugin.openFolder(dir)).root, dir)
   assert.equal(setup(dir, 'check'), 'installed')
   assert.equal(setup(dir, 'install'), 'already installed')
   const installed = readFileSync(file, 'utf8')
