@@ -224,6 +224,65 @@ for (const fault of ['mismatch', 'removed', 'disconnect', 'limit', 'badplan', 'v
     }
   })
 }
+test('dashboard reports partial usage without activating metadata-only models or repricing old runs', async (t) => {
+  const root = temp(t)
+  runtime(root).close()
+  const profiles = JSON.parse(readFileSync('examples/model-catalog.json', 'utf8'))
+  const { target } = profiles[0]
+  const event = {
+    stage: 'build',
+    state: 'completed',
+    at: 1704067201000,
+    target,
+    confirmed: target.model,
+    observed: target.model,
+    requests: 1,
+    evidence: 'model_response',
+    usage: { input: 9 }
+  }
+  const run = {
+    id: randomUUID(),
+    started: event.at,
+    status: 'blocked',
+    spec: {},
+    project: 'fixture',
+    events: [event]
+  }
+  const db = new DatabaseSync(join(root, 'runs.db'))
+  try {
+    db.prepare("INSERT INTO records VALUES('run',?,?)").run(run.id, JSON.stringify(run))
+  } finally {
+    db.close()
+  }
+  const server = serve(root, 0, [], profiles)
+  await once(server, 'listening')
+  try {
+    const url = 'http://127.0.0.1:' + server.address().port
+    const response = await fetch(url + '/events', { signal: AbortSignal.timeout(8000) })
+    let text = ''
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      text += chunk
+      if (text.includes('\n\n')) break
+    }
+    const state = JSON.parse(text.split('\n')[0].slice(6))
+    assert.deepEqual(
+      state.models,
+      state.modelCatalog.map((m) => m.target)
+    )
+    assert.ok(!state.models.some((m) => m.model === target.model))
+    const report = state.runs[0].usageTotals
+    assert.equal(report.knownInput, 9)
+    assert.equal(report.knownOutput, null)
+    assert.equal(report.missingOutput, 1)
+    assert.equal(report.unpriced, 1)
+    assert.deepEqual(report.estimatedByCurrency, {})
+    const csv = await (await fetch(url + '/runs.csv')).text()
+    assert.match(csv, /unknown_price/)
+  } finally {
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  }
+})
 test('local API rejects other origins, streams results', async (t) => {
   const server = serve(temp(t), 0)
   await once(server, 'listening')

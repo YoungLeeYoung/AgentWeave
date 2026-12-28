@@ -3,7 +3,10 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { resolve, runFlow, type Adapter, type Run, type Store } from './core.ts'
 import { diffFiles } from './audit.ts'
-import { projectWorkspace, hashFiles, contractHash, type Files, type Project } from './project.ts'
+import { projectWorkspace, hashFiles, contractHash, type Project } from './project.ts'
+import { projectSnapshot, projectReader } from './project-artifacts.ts'
+import { resolveArtifact } from './artifacts.ts'
+export { projectSnapshot }
 import { inferenceAdapter } from './inference.ts'
 import { projectGenerate, projectModels } from './gateway.ts'
 
@@ -13,12 +16,6 @@ export function verifiedPatch(root: string, run: Run) {
   const bytes = readFileSync(join(root, run.id, 'changes.patch'))
   if (createHash('sha256').update(bytes).digest('hex') !== run.patchSha256) throw Error('conflict')
   return bytes
-}
-export function projectSnapshot(root: string, id: string, version: string): Files {
-  if (!/^[a-f0-9-]{36}$/.test(id) || !/^[a-f0-9]{64}$/.test(version)) throw Error('invalid reference')
-  const files = JSON.parse(readFileSync(join(root, id, version + '.json'), 'utf8'))
-  if (hashFiles(files) !== version) throw Error('conflict')
-  return files
 }
 export function develop(
   root: string,
@@ -94,14 +91,26 @@ export function develop(
           save(r) {
             if (!r.ended) save(r)
           },
-          approve: store.approve
+          approve: store.approve,
+          catalog: store.catalog,
+          createContext: store.createContext
         },
         control.signal,
         checkpoint,
-        ws.definition
+        {
+          ...ws.definition,
+          verifyArtifact(ref, current) {
+            if (ref.id !== 'workspace') throw Error('missing_artifact')
+            // New snapshots need validation before registration. Later reads require the current grant.
+            if (current)
+              resolveArtifact(current, current.headHash!, [ref], ref, projectReader(root, run.id))
+            else projectSnapshot(root, run.id, ref.sha256)
+          }
+        }
       )
       if (run.status === 'passed') {
         ws.unchanged()
+        projectSnapshot(root, run.id, ws.snapshot().version)
         const patch = await diffFiles(ws.original, ws.result())
         if (!patch || control.signal.aborted) throw Error('not_ready')
         ws.unchanged()

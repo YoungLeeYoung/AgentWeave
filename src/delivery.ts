@@ -1,4 +1,5 @@
 import { gitBinary } from './git.ts'
+import { beginDelivery } from './context-store.ts'
 import { randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import {
@@ -157,11 +158,16 @@ async function verify(
     if (apply) {
       ws.unchanged()
       signal?.throwIfAborted()
+      const receipt = beginDelivery(root, run.id, run.base!, version)
       try {
+        ws.unchanged()
         git([])
         if (hashFiles(collect(p)) !== version) throw Error('inspect_worktree')
+        receipt.confirm()
       } catch {
         throw Error('inspect_worktree')
+      } finally {
+        receipt.close()
       }
     }
     if (!existing) {

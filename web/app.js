@@ -1,4 +1,36 @@
 const h = React.createElement
+function usageText(t) {
+  const known = (n, missing) => (n === null ? '未知' : String(n) + (missing ? '（部分）' : ''))
+  return known(t.knownInput, t.missingInput) + ' / ' + known(t.knownOutput, t.missingOutput)
+}
+function estimateText(t) {
+  const sums = Object.entries(t.estimatedByCurrency).map(([currency, value]) => currency + ' ' + value)
+  return sums.length ? sums.join(' · ') + (t.unpriced ? '（部分）' : '') : '未知'
+}
+function modelInfo(entry) {
+  const p = entry?.profile
+  if (!p) return '未提供'
+  const now = Date.now()
+  const price = p.price
+  return [
+    p.source.kind,
+    ...(p.capabilities ?? []),
+    p.contextWindow && '窗口 ' + p.contextWindow,
+    p.toolCalling === undefined ? '' : p.toolCalling ? '支持工具' : '不支持工具',
+    p.configured === false ? '未配置' : '',
+    p.available === false ? '不可用' : '',
+    price &&
+      (price.source.updatedAtMs <= now && now < price.validUntilMs
+        ? price.currency +
+          ' 每百万 Token 入 ' +
+          price.inputPerMillion +
+          ' / 出 ' +
+          price.outputPerMillion
+        : '价格不在有效期')
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
 const checkReasons = {
   module: '模块加载失败，核对语法、导入和导出',
   threw: '函数执行异常',
@@ -425,7 +457,7 @@ function App() {
             )
         ),
         table(
-          ['阶段', '执行平台', '本机模型', '输入'],
+          ['阶段', '执行平台', '本机模型', '能力与参考价', '输入'],
           projectStages.map((s) => [
             stages[s],
             select(
@@ -449,6 +481,12 @@ function App() {
               ],
               (binding) => chooseRoute(s, { binding }),
               stages[s] + '本机模型'
+            ),
+            modelInfo(
+              data.modelCatalog?.find(
+                ({ target }) =>
+                  target.platform === routes[s].platform && target.binding === routes[s].binding
+              )
             ),
             {
               plan: '需求、源码、验收条件',
@@ -771,7 +809,7 @@ function App() {
       '返工次数',
       completed.reduce((sum, r) => sum + r.events.filter((e) => e.stage === 'repair').length, 0)
     ],
-    ['真实推理次数', completed.reduce((sum, r) => sum + (r.usage?.calls || 0), 0)]
+    ['已观测推理', completed.reduce((sum, r) => sum + (r.usageTotals?.observedRequests || 0), 0)]
   ]
   const compare = h(
     'section',
@@ -812,7 +850,7 @@ function App() {
         '模式',
         '耗时',
         ...Object.values(stages),
-        '推理 / 网关',
+        '观测 / DSH 路由 / 网关',
         '输入 / 输出 Token',
         '估算',
         '实付'
@@ -833,11 +871,19 @@ function App() {
             : '模拟',
         r.ended ? ((r.ended - r.started) / 1000).toFixed(2) + ' s' : '—',
         ...Object.keys(stages).map((s) => r.events.filter((e) => e.stage === s).length),
-        r.usage ? r.usage.calls + ' / ' + r.usage.gateway : '—',
-        r.usage ? r.usage.input + ' / ' + r.usage.output : '—',
-        r.project || r.spec.lab
-          ? '未知'
-          : r.events.reduce((v, e) => v + (e.estimate || 0), 0).toFixed(2),
+        r.usageTotals
+          ? [
+              r.usageTotals.observedRequests,
+              r.usageTotals.preparedRequests,
+              r.usageTotals.gatewayRequests
+            ].join(' / ')
+          : '—',
+        r.usageTotals ? usageText(r.usageTotals) : '—',
+        r.usageTotals
+          ? estimateText(r.usageTotals)
+          : r.project || r.spec.lab
+            ? '未知'
+            : r.events.reduce((v, e) => v + (e.estimate || 0), 0).toFixed(2),
         '未知'
       ])
     )

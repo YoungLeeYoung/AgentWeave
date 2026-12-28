@@ -10,7 +10,8 @@ import { pathToFileURL } from 'node:url'
 import { basename } from 'node:path'
 import { loadProject } from './src/project.ts'
 import { verifiedPatch } from './src/development.ts'
-import { summarizeUsage } from './src/usage.mjs'
+import { usageReport } from './src/model-usage.ts'
+import type { ModelProfile } from './src/model-catalog.ts'
 import { projectModels } from './src/gateway.ts'
 
 export function serve(
@@ -22,9 +23,10 @@ export function serve(
     'examples/cross-platform.json',
     'examples/budget.json',
     'examples/invoice.json'
-  ]
+  ],
+  profiles: ModelProfile[] = []
 ) {
-  const app = runtime(root)
+  const app = runtime(root, profiles)
   const registered = projectPaths.map((path) => ({ name: basename(path), config: loadProject(path) }))
   if (new Set(registered.map((r) => r.name)).size !== registered.length)
     throw Error('duplicate project names')
@@ -41,24 +43,27 @@ export function serve(
       })
     )
   }
-  const state = () =>
-    JSON.stringify({
+  const state = () => {
+    const models = projectModels()
+    return JSON.stringify({
       runs: app.list('run', 50).map((r) => {
         if (!r.project) return r
-        const usage = summarizeUsage(r.events)
-        for (const e of r.events)
-          if (e.evidence === 'dsh_prepared_call') {
-            usage.calls += e.requests ?? 0
-            usage.input += e.usage?.input ?? 0
-            usage.output += e.usage?.output ?? 0
-          }
-        return { ...r, usage }
+        const { totals } = usageReport(r)
+        // Preserve the original dashboard fields. Completeness is explicit in usageTotals.
+        const usage = {
+          calls: totals.observedRequests + totals.preparedRequests,
+          input: totals.knownInput ?? 0,
+          output: totals.knownOutput ?? 0,
+          gateway: totals.gatewayRequests
+        }
+        return { ...r, usage, usageTotals: totals }
       }),
       templates: app.list('template'),
       routings: app.list('routing').filter((item) => registered.some((p) => p.name === item.project)),
       choices: choices(),
       lab: labChoices(),
-      models: projectModels(),
+      models,
+      modelCatalog: app.describeModels(models),
       projects: registered.map(({ name, config }) => ({
         name,
         spec: config.spec,
@@ -69,6 +74,7 @@ export function serve(
       rules: rules.map(({ name, task }) => ({ name, task })),
       example
     })
+  }
   const timers = new Set<ReturnType<typeof setInterval>>()
   const server = createServer(async (req, res) => {
     try {
@@ -200,6 +206,13 @@ export function serve(
   return server.listen(port, '127.0.0.1')
 }
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  serve('.agentweave', 4173, process.argv.length > 2 ? process.argv.slice(2) : undefined)
+  const args = process.argv.slice(2)
+  let profiles: ModelProfile[] = []
+  if (args[0] === '--catalog') {
+    if (!args[1]) throw Error('missing_catalog_file')
+    profiles = JSON.parse(readFileSync(args[1], 'utf8'))
+    args.splice(0, 2)
+  }
+  serve('.agentweave', 4173, args.length ? args : undefined, profiles)
   console.log('AgentWeave • http://127.0.0.1:4173')
 }

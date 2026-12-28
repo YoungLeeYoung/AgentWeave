@@ -89,6 +89,7 @@ function digest(value: unknown) {
   return hash
 }
 const artifact = fields({ id: text, sha256: digest })
+export { artifact as parseArtifactRef }
 const changes = {
   plan: fields({ kind: oneOf('plan'), steps: list(text, 1), checks: list(text, 1) }),
   contract: fields(
@@ -114,6 +115,7 @@ const changes = {
   decision: fields({ kind: oneOf('decision'), decision: text, rationale: text }),
   progress: fields({ kind: oneOf('progress'), status, detail: text }),
   attempt: fields({ kind: oneOf('attempt'), status: attemptStatus }),
+  writeIntent: fields({ kind: oneOf('writeIntent'), base: artifact }),
   work: fields({ kind: oneOf('work'), id: text, description: text, status }),
   artifact: fields({ kind: oneOf('artifact'), ref: artifact, summary: text }, { parentSha256: digest }),
   test: fields({
@@ -166,6 +168,17 @@ function transition(from: ReturnType<typeof status> | undefined, to: ReturnType<
   if (!from) return
   requireValue(from !== 'completed' && (to !== 'pending' || from === 'pending'), 'invalid_transition')
 }
+export function hasPendingWrite(history: Entry[]) {
+  const intent = ofKind(history, 'writeIntent').at(-1)
+  if (!intent) return false
+  return !ofKind(history, 'artifact').some(
+    (e) =>
+      e.revision > intent.revision &&
+      e.source.execution?.executionId === intent.source.execution?.executionId &&
+      e.change.ref.id === intent.change.base.id &&
+      e.change.parentSha256 === intent.change.base.sha256
+  )
+}
 function checkEntry(history: Entry[], entry: Entry) {
   const { source: s, change: c } = entry
   requireValue(entry.revision === history.length + 1, 'revision_conflict')
@@ -200,6 +213,7 @@ function checkEntry(history: Entry[], entry: Entry) {
     decision: ['user', 'host'],
     progress: ['host'],
     attempt: ['host'],
+    writeIntent: ['host'],
     work: ['host', 'user'],
     artifact: ['host'],
     test: ['verifier'],
@@ -208,10 +222,22 @@ function checkEntry(history: Entry[], entry: Entry) {
     suggestion: ['model', 'user']
   }
   requireValue(allowed[c.kind].includes(s.kind), 'untrusted_change')
+  if (c.kind === 'writeIntent') {
+    requireValue(
+      c.base.id === 'workspace' &&
+        s.execution &&
+        latestAttempt?.change.status === 'running' &&
+        (s.stage === 'build' || s.stage === 'repair') &&
+        currentArtifacts(history).get(c.base.id)?.change.ref.sha256 === c.base.sha256 &&
+        !ofKind(history, 'writeIntent').some((e) => e.source.attemptId === s.attemptId),
+      'write_conflict'
+    )
+  }
   if (
     (c.kind === 'attempt' && c.status === 'running' && !latestAttempt) ||
     (c.kind === 'progress' && c.status === 'completed')
   ) {
+    requireValue(!hasPendingWrite(history), 'reconciliation_required')
     for (const prior of latestBy(ofKind(history, 'attempt'), (e) => e.source.attemptId).values()) {
       requireValue(prior.change.status !== 'running', 'attempt_busy')
       requireValue(!['unknown', 'reconciling'].includes(prior.change.status), 'reconciliation_required')

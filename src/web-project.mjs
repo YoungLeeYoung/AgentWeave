@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync, readFileSync, readdirSync, lstatSync } from '
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { runFlow } from './core.ts'
+import { tokenCount, modelCatalog } from './model-catalog.ts'
 import { expandEdits } from './edits.ts'
 import { siteInput } from './site-input.mjs'
 import {
@@ -63,11 +64,12 @@ function read(root, id, name) {
   return JSON.parse(readFileSync(file, 'utf8'))
 }
 export async function webProject(
-  { root, workspace, targets, caps, editMode, repairRounds = 2 },
+  { root, workspace, targets, caps, editMode, repairRounds = 2, profiles = [] },
   request,
   send,
   signal
 ) {
+  const catalog = modelCatalog(profiles)
   if (!Number.isInteger(repairRounds) || repairRounds < 0 || repairRounds > 3) throw Error('budget')
   const rounds = caps[2] ? repairRounds : 0
   const { parent } = workspace
@@ -307,14 +309,8 @@ export async function webProject(
         evidence: 'dsh_prepared_call',
         requests: 1,
         usage: {
-          input:
-            Number.isSafeInteger(result.inputTokens) && result.inputTokens >= 0
-              ? result.inputTokens
-              : undefined,
-          output:
-            Number.isSafeInteger(result.outputTokens) && result.outputTokens >= 0
-              ? result.outputTokens
-              : undefined
+          input: tokenCount(result.inputTokens),
+          output: tokenCount(result.outputTokens)
         }
       }
       receive(receipt)
@@ -391,6 +387,7 @@ export async function webProject(
     ws,
     ws,
     {
+      catalog,
       save: () => {
         if (!run.ended) save()
       },

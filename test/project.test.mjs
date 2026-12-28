@@ -22,6 +22,7 @@ import { inferenceAdapter } from '../src/inference.ts'
 import { chat } from '../src/local.ts'
 import { deliver, recoverPatch } from '../src/delivery.ts'
 import { exportCsv } from '../src/report.ts'
+import { runtime } from '../src/runtime.ts'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 
@@ -123,6 +124,134 @@ test('delivery recovery rechecks an approved snapshot without model calls and re
   assert.equal(readFileSync(join(root, 'src/calculate.js'), 'utf8'), old)
   writeFileSync(patch, 'tampered')
   await assert.rejects(recoverPatch(temp, lost, project), /patch_mismatch/)
+})
+test('runtime pins price at dispatch, counts malformed response once and survives catalog changes', async (t) => {
+  const { temp, project } = setup(t)
+  const source = { kind: 'manual', updatedAtMs: 1 }
+  const price = {
+    source,
+    currency: 'USD',
+    inputPerMillion: '1',
+    outputPerMillion: '2',
+    validUntilMs: Number.MAX_SAFE_INTEGER
+  }
+  const profiles = catalog.map((target) => ({ target, source, price }))
+  const app = runtime(temp, profiles)
+  let id
+  try {
+    const adapter = inferenceAdapter(project, catalog, async (target, prompt) => {
+      assert.ok(!prompt.includes('inputPerMillion'))
+      return { model: target.model, content: 'not json', inputTokens: 10, outputTokens: 5 }
+    })
+    const run = await app.project(project, 'demo', new AbortController(), undefined, adapter).done
+    id = run.id
+    assert.equal(run.status, 'blocked')
+    assert.equal(app.usage(id).totals.observedRequests, 1)
+    assert.deepEqual(app.usage(id).totals.estimatedByCurrency, { USD: '0.00002' })
+  } finally {
+    app.close()
+  }
+  price.inputPerMillion = '100'
+  const next = runtime(temp, profiles)
+  try {
+    assert.equal(next.describeModels(catalog)[0].profile.price.inputPerMillion, '100')
+    assert.deepEqual(next.usage(id).totals.estimatedByCurrency, { USD: '0.00002' })
+  } finally {
+    next.close()
+  }
+})
+test('runtime reopens both candidate revisions and the confirmed delivery receipt', async (t) => {
+  const { temp, project } = setup(t)
+  const app = runtime(temp)
+  const adapter = inferenceAdapter(project, catalog, generator())
+  let run, context
+  try {
+    run = await app.project(project, 'demo', new AbortController(), undefined, adapter).done
+    assert.equal(run.status, 'passed')
+    context = app.context(run.id)
+    assert.deepEqual(
+      context.events.filter((e) => e.change.kind === 'writeIntent').map((e) => e.source.stage),
+      ['build', 'repair']
+    )
+    assert.equal(app.checkpoint(run.id).requiresReconciliation, false)
+    await deliver(temp, run, project, true)
+  } finally {
+    app.close()
+  }
+  const reopened = runtime(temp)
+  try {
+    assert.deepEqual(reopened.context(run.id), context)
+    const receipt = reopened.deliveryStatus(run.id)
+    assert.equal(receipt.status, 'confirmed')
+    assert.equal(receipt.version, reopened.checkpoint(run.id).version)
+    const refs = context.events.filter((e) => e.change.kind === 'artifact').map((e) => e.change.ref)
+    const current = refs.at(-1)
+    const read = () => reopened.resolveArtifact(run.id, context.headHash, current)
+    assert.equal(read()['src/calculate.js'], main)
+    assert.throws(() => reopened.resolveArtifact(run.id, context.headHash, refs[1]), /artifact_conflict/)
+    assert.equal(projectSnapshot(temp, run.id, refs[1].sha256)['src/calculate.js'], old)
+    writeFileSync(join(temp, run.id, current.sha256 + '.json'), '{}')
+    assert.throws(read, /artifact_conflict/)
+  } finally {
+    reopened.close()
+  }
+})
+test('changed disk input after planning stops the next model dispatch', async (t) => {
+  const { temp, project } = setup(t)
+  const log = []
+  const generate = generator(log)
+  const adapter = inferenceAdapter(project, catalog, async (...args) => {
+    const answer = await generate(...args)
+    const run = app.list()[0]
+    writeFileSync(join(temp, run.id, run.base + '.json'), '{}')
+    return answer
+  })
+  const app = runtime(temp)
+  try {
+    const run = await app.project(project, 'demo', new AbortController(), undefined, adapter).done
+    assert.equal(run.status, 'blocked')
+    assert.deepEqual(
+      log.map((e) => e.target.model),
+      ['planner']
+    )
+    assert.equal(
+      app.context(run.id).events.some((e) => e.change.kind === 'writeIntent'),
+      false
+    )
+  } finally {
+    app.close()
+  }
+})
+test('stage input cap blocks before generation with no uncertain write or fallback', async (t) => {
+  const { temp, project } = setup(t)
+  const log = []
+  project.spec.contextBudget = { default: 50000, build: 1 }
+  const app = runtime(temp)
+  try {
+    const run = await app.project(
+      project,
+      'demo',
+      new AbortController(),
+      undefined,
+      inferenceAdapter(project, catalog, generator(log))
+    ).done
+    assert.equal(run.status, 'blocked')
+    assert.deepEqual(
+      log.map((e) => e.target.model),
+      ['planner']
+    )
+    const last = run.events.at(-1)
+    assert.equal(last.errorCode, 'context_budget_exceeded')
+    assert.equal(last.contextUsage.limit, 1)
+    assert.ok(last.contextUsage.inputEstimate > 1)
+    assert.equal(app.checkpoint(run.id).requiresReconciliation, false)
+    assert.equal(
+      app.context(run.id).events.some((e) => e.change.kind === 'writeIntent'),
+      false
+    )
+  } finally {
+    app.close()
+  }
 })
 test('multi-file planning, failed test, repair, review, portable patch', async (t) => {
   const { temp, project, root } = setup(t)
@@ -250,6 +379,7 @@ test('HTTP recipients get scoped goal, approved checks, current evidence and rev
       ...ws.definition,
       repairAfterReview: true,
       constraints,
+      decisions: [{ decision: 'Keep public API', rationale: 'Stable clients' }],
       taskId: 'logical-task',
       agentFor: (stage) => ({
         agentId: 'test-agent',
@@ -287,6 +417,8 @@ test('HTTP recipients get scoped goal, approved checks, current evidence and rev
     assert.equal(data.schemaVersion, 1)
     assert.equal(data.status, 'active')
     assert.deepEqual(data.artifact, packet.artifacts[0].change)
+    assert.equal(data.decisions[0].decision, 'Keep public API')
+    assert.equal(data.decisions[0].rationale, 'Stable clients')
     assert.deepEqual(
       data.decisions,
       packet.decisions.map((e) => e.change)

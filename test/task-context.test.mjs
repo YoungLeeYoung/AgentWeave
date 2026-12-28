@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as protocol from '../src/task-context.ts'
+import { composeContext, validateContextBudget } from '../src/context-window.ts'
 import { createTask, parseTask, applyDelta, buildHandoff, verifyHandoff } from '../src/task-context.ts'
 
 const identity = { schemaVersion: 1, taskId: 'multiply', runId: 'run-1' }
@@ -71,6 +72,96 @@ function built() {
   return update(prepared(), { kind: 'artifact', ref: output, summary: '新增乘法导出' })
 }
 const roundTrip = (value) => JSON.parse(JSON.stringify(value))
+
+test('stage views preserve the original goal, decisions and failure evidence at the exact input boundary', () => {
+  const decision = { kind: 'decision', decision: '保留旧接口', rationale: '兼容现有调用方' }
+  const done = { kind: 'work', id: 'done', description: 'old note', status: 'completed' }
+  const diagnostic = '详细诊断'.repeat(300)
+  const details = JSON.stringify({
+    outcome: 'passed',
+    failures: ['negative'],
+    reasons: ['mismatch'],
+    diagnostics: [diagnostic],
+    secret: 'do-not-export'
+  })
+  let task = update(built(), decision)
+  task = update(task, done)
+  task = update(task, { ...failed, details }, 'verifier', 'check')
+  const packet = buildHandoff(task, request('repair', refs), refs)
+  const saved = roundTrip(packet)
+  const schema = { type: 'object' }
+  const prefix = 'immutable source 😀'
+  const render = (p, budget, count) =>
+    composeContext(p, { readOnly: [], writable: ['x.js'] }, prefix, schema, budget, count)
+  const parse = (r) => JSON.parse(r.prompt.split('\n').at(-1))
+  const full = render(packet)
+  assert.equal(
+    full.usage.inputEstimate,
+    Buffer.byteLength(full.prompt) + Buffer.byteLength(JSON.stringify(schema))
+  )
+  assert.equal(parse(full).tests[0].diagnostics[0], diagnostic)
+  const small = render(packet, { default: 1, repair: full.usage.inputEstimate - 1 })
+  assert.equal(small.usage.omittedDiagnostics, 1)
+  assert.equal(small.usage.summarizedWork, 1)
+  assert.equal(parse(small).tests[0].outcome, 'failed')
+  assert.deepEqual(parse(small).tests[0].failures, ['negative'])
+  assert.deepEqual(parse(small).tests[0].reasons, ['mismatch'])
+  assert.equal(parse(small).instructions, approval.instructions)
+  assert.equal(render(packet, { repair: small.usage.inputEstimate }).prompt, small.prompt)
+  assert.throws(
+    () => render(packet, { repair: small.usage.inputEstimate - 1 }),
+    /context_budget_exceeded/
+  )
+  assert.deepEqual(packet, saved)
+  const review = render(buildHandoff(task, request('review', refs), refs))
+  const planView = render(buildHandoff(task, request('plan', refs), refs))
+  assert.equal(parse(review).tests[0].diagnostics, undefined)
+  assert.deepEqual(parse(planView).tests, [])
+  for (const r of [full, small, review, planView]) {
+    const data = parse(r)
+    assert.deepEqual(data.decisions, [decision])
+    assert.equal(data.originalRequest, original.originalRequest)
+    assert.deepEqual(data.constraints, original.constraints)
+    assert.deepEqual(data.plan, plan.steps)
+    assert.ok(!r.prompt.includes('do-not-export'))
+  }
+  assert.equal(
+    render(packet, { repair: 42 }, (text, schema, stage, model) => {
+      assert.equal(stage, 'repair')
+      assert.deepEqual(model, packet.to.target)
+      assert.ok(text.includes(prefix))
+      assert.deepEqual(JSON.parse(schema), { type: 'object' })
+      return 42
+    }).usage.inputEstimate,
+    42
+  )
+  const multiple = update(
+    built(),
+    { ...failed, details: JSON.stringify({ diagnostics: ['first', diagnostic] }) },
+    'verifier',
+    'check'
+  )
+  const partial = render(buildHandoff(multiple, request('repair', refs), refs), {
+    repair: small.usage.inputEstimate + 100
+  })
+  assert.deepEqual(parse(partial).tests[0].diagnostics, ['first'])
+  assert.equal(partial.usage.omittedDiagnostics, 1)
+  assert.throws(() => render(packet, undefined, () => NaN), /invalid_token_estimate/)
+})
+test('input budgets reject unknown stages and invalid limits', () => {
+  for (const bad of [
+    null,
+    {},
+    [],
+    { plan: 0 },
+    { default: 1.5 },
+    { build: -2 },
+    { review: '200' },
+    { other: 100 }
+  ]) {
+    assert.throws(() => validateContextBudget(bad), /invalid_context_budget/)
+  }
+})
 
 test('one shared head serializes competing commits and deduplicates command retries', async () => {
   const head = protocol.createContextHead(createTask(original))

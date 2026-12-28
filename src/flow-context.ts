@@ -18,19 +18,20 @@ const nextAction = {
   review: 'Check the candidate against the original request, effective checks and open findings.'
 }
 
-// One in-memory projection per flow. No context, source or prompts on Run.events.
+// The runtime supplies a durable head. Isolated callers retain the in-memory default.
 export function createFlowContext(
   run: Run,
   definition: TaskDefinition,
   initialVersion: string,
-  reviewOnly: boolean
+  reviewOnly: boolean,
+  createHead: typeof createContextHead = createContextHead
 ) {
   const identity = {
     schemaVersion: 1 as const,
     taskId: definition.taskId ?? 'task:' + run.id,
     runId: run.id
   }
-  const head = createContextHead(
+  const head = createHead(
     createTask({
       ...identity,
       originalRequest: run.spec.task,
@@ -53,6 +54,7 @@ export function createFlowContext(
     return checksDigest === undefined ? {} : { checksDigest }
   }
   let ref = { id: 'workspace', sha256: initialVersion }
+  definition.verifyArtifact?.(ref)
   let attemptId = run.id + '/input'
   let stage: Provenance['stage'] = reviewOnly ? 'review' : 'plan'
   let target: Target | null = null
@@ -77,6 +79,8 @@ export function createFlowContext(
     )
   }
   append({ kind: 'artifact', ref, summary: reviewOnly ? 'Restored candidate' : 'Scoped input snapshot' })
+  for (const { decision, rationale } of definition.decisions ?? [])
+    append({ kind: 'decision', decision, rationale })
   if (reviewOnly)
     append({
       kind: 'contract',
@@ -106,12 +110,20 @@ export function createFlowContext(
         append({ kind: 'approval', ...common, instructions: state.originalRequest }, 'user')
       else append({ kind: 'contract', ...common, mode: 'fixed' })
     },
+    beforeWrite() {
+      definition.verifyArtifact?.(ref, state)
+      if (checksDigest !== undefined && definition.checksDigest?.() !== checksDigest)
+        throw Error('checks_conflict')
+      append({ kind: 'writeIntent', base: ref })
+    },
     written(version: string, files: string[]) {
       const parentSha256 = ref.sha256
       ref = { id: ref.id, sha256: version }
+      definition.verifyArtifact?.(ref)
       append({ kind: 'artifact', ref, parentSha256, summary: 'Changed files: ' + JSON.stringify(files) })
     },
     checked(report: Report) {
+      definition.verifyArtifact?.(ref, state)
       stage = 'check'
       attemptId = run.id + '/check/' + run.events.length
       append(
@@ -181,6 +193,7 @@ export function createFlowContext(
       }
       const inventory = [{ id: ref.id, sha256: version }]
       try {
+        definition.verifyArtifact?.(ref, state)
         return {
           packet: buildHandoff(state, request, inventory),
           verify: (received: unknown) => verifyHandoff(received, state, request, inventory)

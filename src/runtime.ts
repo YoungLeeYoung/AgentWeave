@@ -1,4 +1,10 @@
 import { DatabaseSync } from 'node:sqlite'
+import { modelCatalog, type ModelProfile } from './model-catalog.ts'
+import { usageReport } from './model-usage.ts'
+import { resolveArtifact } from './artifacts.ts'
+import { projectReader } from './project-artifacts.ts'
+import { contextStore, checkpoint as contextCheckpoint, transaction } from './context-store.ts'
+import { checkModules, collect, hashFiles, contractHash } from './project.ts'
 import { randomUUID, createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { recoverPatch } from './delivery.ts'
@@ -23,11 +29,13 @@ function preflight(spec: Spec) {
     throw Error('only fixture task allowed')
   resolve(spec, { catalog: spec.lab ? labChoices : choices })
 }
-export function runtime(root = '.agentweave') {
+export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] = []) {
+  const catalog = modelCatalog(profiles)
   mkdirSync(root, { recursive: true })
   const db = new DatabaseSync(join(root, 'runs.db'))
   db.exec('PRAGMA busy_timeout=5000')
   db.exec('CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT,data TEXT,PRIMARY KEY(kind,id))')
+  const contexts = contextStore(db)
   const put = db.prepare('INSERT OR REPLACE INTO records VALUES(?,?,?)')
   const list = (kind = 'run', limit = -1) =>
     db
@@ -92,11 +100,19 @@ export function runtime(root = '.agentweave') {
       process.kill(prior.owner, 0)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue
-      const last = prior.events.at(-1)
-      prior.status = last?.stage === 'check' ? 'verification_error' : 'reconcile'
-      if (last?.state === 'running') last.state = prior.status
-      prior.ended = Date.now()
-      save(prior)
+      transaction(db, () => {
+        const row = db.prepare("SELECT data FROM records WHERE kind='run' AND id=?").get(prior.id)
+        if (!row || row.data !== JSON.stringify(prior)) return
+        const task = contexts.interrupt(prior.id)
+        const last = prior.events.at(-1)
+        prior.status =
+          last?.stage === 'check' && !(task && contextCheckpoint(task).requiresReconciliation)
+            ? 'verification_error'
+            : 'reconcile'
+        if (last?.state === 'running') last.state = prior.status
+        prior.ended = Date.now()
+        save(prior)
+      })
     }
   }
   function save(run: Run) {
@@ -194,9 +210,109 @@ export function runtime(root = '.agentweave') {
       throw Error('no_checkpoint')
     return launch(source.spec, false, source)
   }
+  function resolveCurrent(id: string, expectedHead: string, request: unknown) {
+    const task = contexts.load(id)
+    if (!task) throw Error('unknown_context')
+    const point = contextCheckpoint(task)
+    if (point.requiresReconciliation) throw Error('reconciliation_required')
+    if (!point.version) throw Error('missing_artifact')
+    const files = resolveArtifact(
+      task,
+      expectedHead,
+      [{ id: 'workspace', sha256: point.version }],
+      request,
+      projectReader(root, id)
+    )
+    if (contexts.load(id)?.headHash !== expectedHead) throw Error('revision_conflict')
+    return files
+  }
   return {
     list,
+    context: contexts.load,
+    describeModels: catalog.describe,
+    usage(id: string) {
+      const row = db.prepare("SELECT data FROM records WHERE kind='run' AND id=?").get(id)
+      if (!row) throw Error('unknown_run')
+      return usageReport(JSON.parse(String(row.data)))
+    },
+    resolveArtifact: resolveCurrent,
+    checkpoint(id: string) {
+      const task = contexts.load(id)
+      return task && contextCheckpoint(task)
+    },
+    deliveryStatus: contexts.deliveryStatus,
+    async recheck(id: string, p: Project, signal = new AbortController().signal) {
+      const prior = list().find((r) => r.id === id)
+      const task = contexts.load(id)
+      if (
+        !task ||
+        !prior?.project ||
+        !prior.ended ||
+        !['verification_error', 'reconcile'].includes(prior.status)
+      )
+        throw Error('no_checkpoint')
+      const point = contextCheckpoint(task)
+      if (point.requiresReconciliation || point.status !== 'succeeded')
+        throw Error('reconciliation_required')
+      const authorization = task.events.findLast(
+        (e) => e.change.kind === 'approval' || e.change.kind === 'contract'
+      )?.change
+      const version = point.version
+      if (
+        !version ||
+        !task.events.some(
+          (e) => e.change.kind === 'artifact' && e.change.parentSha256 && e.change.ref.sha256 === version
+        ) ||
+        !authorization ||
+        !('checksDigest' in authorization) ||
+        authorization.checksDigest !== contractHash(p)
+      )
+        throw Error('scope_changed')
+      const confirm = () => {
+        if (hashFiles(collect(p)) !== prior.base || contractHash(p) !== authorization.checksDigest)
+          throw Error('conflict')
+        return resolveCurrent(id, task.headHash!, { id: 'workspace', sha256: version })
+      }
+      const report = await checkModules(confirm(), p.checks, signal)
+      signal.throwIfAborted()
+      confirm()
+      if (report.version !== version) throw Error('conflict')
+      contexts.commit(
+        {
+          schemaVersion: 1,
+          taskId: task.taskId,
+          runId: id,
+          baseRevision: task.revision,
+          baseHash: task.headHash!,
+          commandId: randomUUID(),
+          change: {
+            kind: 'test',
+            checkId: 'acceptance',
+            refs: [{ id: 'workspace', sha256: version }],
+            command: null,
+            outcome: report.passed ? 'passed' : 'failed',
+            details: JSON.stringify({
+              count: report.count,
+              failures: report.failures,
+              reasons: report.reasons,
+              diagnostics: report.diagnostics
+            })
+          }
+        },
+        {
+          kind: 'verifier',
+          actorId: 'recheck',
+          stage: 'check',
+          atMs: Date.now(),
+          attemptId: randomUUID(),
+          target: null
+        }
+      )
+      return report
+    },
     async recover(id: string, project: string, config: Project) {
+      const task = contexts.load(id)
+      if (task && contextCheckpoint(task).requiresReconciliation) throw Error('reconciliation_required')
       const prior = list().find((r) => r.id === id && r.project === project)
       if (!prior) throw Error('unknown_run')
       const recovered = await recoverPatch(root, prior, config)
@@ -230,7 +346,7 @@ export function runtime(root = '.agentweave') {
         root,
         config,
         name,
-        { save, approve: decision },
+        { save, approve: decision, createContext: contexts.create, catalog },
         control,
         adapter
       )

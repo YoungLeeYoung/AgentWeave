@@ -1,5 +1,9 @@
 # Phase 1C · 受控工程的跨模型交接
 
+模型实际收到的上下文筛选、证据摘要和可选输入上限见 [Phase 1E](phase-1e-context-window.md)。
+
+后续更新见 [Phase 1D](phase-1d-persistence.md)。下文的内存模式仍用于未注入存储的调用方，受控工程运行时已接入 SQLite。
+
 ## Phase 1C.1 增量验证
 
 在 Windows、Node.js 24.22.3 上执行 `node --test`，156 项通过，0 失败，0 跳过。协议专项 15 项通过。以下五项回归在加固前均可复现，修复后通过。

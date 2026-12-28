@@ -1,0 +1,32 @@
+[
+  {
+    "target": {
+      "platform": "fixture",
+      "provider": "offline-example",
+      "model": "demo-model",
+      "binding": "demo-slot"
+    },
+    "source": {
+      "kind": "manual",
+      "updatedAtMs": 1704067200000,
+      "method": "Fictional example for offline tests only"
+    },
+    "capabilities": ["code", "review"],
+    "contextWindow": 8192,
+    "maxOutputTokens": 2048,
+    "toolCalling": false,
+    "configured": true,
+    "available": true,
+    "price": {
+      "currency": "USD",
+      "inputPerMillion": "0.50",
+      "outputPerMillion": "2.00",
+      "validUntilMs": 1735689600000,
+      "source": {
+        "kind": "manual",
+        "updatedAtMs": 1704067200000,
+        "method": "Fictional expired rate"
+      }
+    }
+  }
+]

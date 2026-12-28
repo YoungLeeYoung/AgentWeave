@@ -1,4 +1,13 @@
+import { routeEvidence } from './route-evidence.ts'
 import { createFlowContext } from './flow-context.ts'
+import type { Catalog } from './model-catalog.ts'
+import {
+  ContextBudgetError,
+  validateContextBudget,
+  type ContextBudget,
+  type ContextUsage
+} from './context-window.ts'
+import type { ContextHead } from './context-store.ts'
 import type { TaskContextV1, HandoffV1, AgentRef } from './task-context.ts'
 
 export type Stage = 'plan' | 'build' | 'repair' | 'review'
@@ -16,6 +25,7 @@ export type Spec = {
   requireApproval?: boolean
   outputLimits?: Partial<Record<Stage, number | 'auto'>>
   editMode?: 'edits' | 'full'
+  contextBudget?: ContextBudget
 }
 export type Report = {
   passed: boolean
@@ -26,6 +36,7 @@ export type Report = {
   reasons?: string[]
 }
 export type ResponseReceipt = {
+  contextUsage?: ContextUsage
   confirmed: string
   observed?: string
   session: string
@@ -37,6 +48,7 @@ export type ResponseReceipt = {
   usage?: { input?: number; output?: number }
 }
 export interface Adapter {
+  supportsContextBudget?: boolean
   handoffVersion?: 1
   catalog(): Target[]
   execute(
@@ -45,7 +57,8 @@ export interface Adapter {
     input: unknown,
     signal: AbortSignal,
     receive?: (receipt: ResponseReceipt) => void,
-    verify?: (received: unknown) => HandoffV1
+    verify?: (received: unknown) => HandoffV1,
+    contextBudget?: ContextBudget
   ): Promise<ResponseReceipt & { output: any }>
 }
 export interface Workspace {
@@ -57,7 +70,9 @@ export interface TaskDefinition {
   taskId?: string
   agentFor?: (stage: Stage, target: Target) => AgentRef | null
   checksDigest?: () => string
+  verifyArtifact?: (ref: import('./task-context.ts').ArtifactRef, current?: TaskContextV1) => void
   constraints?: TaskContextV1['constraints']
+  decisions?: { decision: string; rationale: string }[]
   repairAfterReview?: boolean
   initialReview?: string
   proposalOnly?: boolean
@@ -73,6 +88,8 @@ export interface Verifier {
   check(version: string, signal: AbortSignal): Promise<Report>
 }
 export interface Store {
+  catalog?: Catalog
+  createContext?(initial: TaskContextV1): ContextHead
   save(run: Run): void
   approve?(run: Run, signal: AbortSignal): Promise<boolean>
 }
@@ -97,6 +114,7 @@ export type Run = {
 }
 
 export function resolve(spec: Spec, adapter: Pick<Adapter, 'catalog'>, repairAfterReview = false) {
+  validateContextBudget(spec?.contextBudget)
   if (
     typeof spec?.task !== 'string' ||
     !spec.task.trim() ||
@@ -140,12 +158,15 @@ export async function runFlow(
 ) {
   const { spec } = run
   const targets = resolve(spec, agent, definition.repairAfterReview)
+  if (spec.contextBudget && !agent.supportsContextBudget) throw Error('unsupported_context_budget')
   const token = run.id
   let contextFlow: ReturnType<typeof createFlowContext> | undefined
   let event: any
   function start(stage: string, target?: Target) {
     signal.throwIfAborted()
     event = { stage, target, at: Date.now(), state: 'running' }
+    const price = target && store.catalog?.lookup(target)?.price
+    if (price) event.price = price
     run.events.push(event)
     store.save(run)
   }
@@ -161,6 +182,7 @@ export async function runFlow(
     if (delivery) input = { ...input, handoff: delivery.packet }
     start(stage, target)
     const record = (receipt: ResponseReceipt) => {
+      if (receipt.contextUsage) event.contextUsage = receipt.contextUsage
       const {
         confirmed,
         observed,
@@ -190,17 +212,12 @@ export async function runFlow(
       structuredClone(input),
       signal,
       record,
-      delivery?.verify
+      delivery?.verify,
+      spec.contextBudget
     )
     signal.throwIfAborted()
     record(result)
-    const { confirmed, observed } = result
-    const prepared =
-      target.platform === 'dsh-api' &&
-      result.evidence === 'dsh_prepared_call' &&
-      observed === undefined &&
-      result.selection === JSON.stringify([target.provider, target.model])
-    if (confirmed !== target.model || (!prepared && observed !== target.model)) throw Error('route')
+    if (routeEvidence(target, result) === 'unverified') throw Error('route')
     return result.output
   }
   async function work() {
@@ -211,7 +228,13 @@ export async function runFlow(
     )
       throw Error('empty contract')
     if (agent.handoffVersion === 1)
-      contextFlow = createFlowContext(run, definition, workspace.snapshot().version, !!checkpoint)
+      contextFlow = createFlowContext(
+        run,
+        definition,
+        workspace.snapshot().version,
+        !!checkpoint,
+        store.createContext
+      )
     let plan = { goal: spec.task, files, criteria, questions: [], token, context }
     if (!checkpoint && targets.has('plan')) {
       if (definition.restoredSteps) start('restore')
@@ -272,6 +295,7 @@ export async function runFlow(
     let version = checkpoint?.version
     for (let i = checkpoint?.repairs ?? (resumeReview ? 1 : 0); ; i++) {
       if (!version) {
+        contextFlow?.beforeWrite()
         version = workspace.write(i ? 'repair' : 'build', change, token)
         const previous = run.events.findLast((e) => e.version)?.version
         Object.assign(event, {
@@ -336,7 +360,9 @@ export async function runFlow(
       ['invalid_edit', 'ambiguous_edit', 'overlapping_edit', 'malformed_output', 'no_change'].includes(
         error.message
       )
+    if (error instanceof ContextBudgetError && event && error.usage) event.contextUsage = error.usage
     const uncertain =
+      !(error instanceof ContextBudgetError) &&
       event?.state === 'running' &&
       ['build', 'repair'].includes(event.stage) &&
       !signal.aborted &&
@@ -352,6 +378,9 @@ export async function runFlow(
             : 'blocked'
     if (event?.state === 'running') {
       const known = [
+        'context_budget_exceeded',
+        'invalid_context_budget',
+        'invalid_token_estimate',
         'plan',
         'report',
         'verdict',

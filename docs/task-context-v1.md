@@ -9,7 +9,7 @@
 1. `createTask` 按解析器的固定字段顺序对初始任务计算 SHA-256。每个事件的 eventId 由前一摘要、revision、commandId、source 和 change 计算。当前 headHash 是最后的事件摘要，空历史时等于初始摘要。修改原需求、约束或历史但没有同步更改摘要会被拒绝。
 2. `parseTask(value, expectedHead)` 重放校验，可传独立保存的可信摘要来检测回滚。无摘要且全部事件无 commandId 和 eventId 的历史按旧 v1 复制导入，补齐确定性的 legacy 编号与摘要。部分缺失、重复操作编号、非法转换会被拒绝。首次导入需可信来源。摘要没有密钥，无法单独证明发送者身份，也不能阻止攻击者重建整条历史。不要用包自带摘要作为可信锚点。
 3. `applyDelta` 是纯计算，允许生成独立候选。受控工程在每次 runFlow 内只创建一个 `createContextHead`，由宿主持有并共享。读者得到副本。提交必须携带 commandId、baseRevision、baseHash，只有匹配当前任务、运行、版本号和内容摘要的更新才能推进。相同命令重复投递须复用同一来源（含时间）、基线与载荷，返回当前快照，不追加事件。重复使用编号提交不同操作会报 command_conflict。
-4. 检查与更新在同一个同步调用中完成。相同版本竞争只有一个成功，相同版本号不同内容也会冲突。失败方需要重新读取并处理差异。独立 head、不同进程和实际工程文件不受这项内存约束保护。没有实现持久化事务、跨进程写锁或崩溃恢复。
+4. 检查与更新在同一个同步调用中完成。相同版本竞争只有一个成功，相同版本号不同内容也会冲突。失败方需要重新读取并处理差异。独立 head、不同进程和实际工程文件不受这项内存约束保护。受控工程的持久化事务、writeIntent 事件与崩溃恢复见 [Phase 1D](phase-1d-persistence.md)。
 
 ### 身份与状态
 
@@ -61,7 +61,7 @@ Phase 1A 和 1B 定义任务事实、变更和交接包。Phase 1C 在受控工�
 | constraints | budget 使用 currency 和最小货币单位整数 amountMinor，deadlineMs 为绝对时间，preference 为 quality、balanced、cost、speed 或 null。requirements 保存技术和范围约束。协议只保留这些值 |
 | ContextDelta | schemaVersion、taskId、runId、baseRevision 和单一 change。没有任意字段覆盖或删除操作 |
 | Provenance | 每条事件的 kind、actorId、atMs、stage、attemptId、target。target 分开表示 platform、provider、model、binding。模型事件必须提供目标，其他来源可为 null。目标描述不证明实际供应商收到了请求 |
-| ArtifactRef | 不透明 id 和 64 位小写十六进制 sha256。摘要由宿主记录。id 不是可直接打开的路径 |
+| ArtifactRef | 不透明 id 和 64 位小写十六进制 sha256。摘要由宿主记录。实际文件访问见 [Phase 1D.1](phase-1d1-artifacts.md) |
 
 ### 更新与权限
 

@@ -57,6 +57,43 @@ test('project review stops on invalid output and bounds repeated repair', async 
   }
 })
 
+test('native review distinguishes reports from tool evidence and never replays uncertain repair', async () => {
+  const state = {
+    task: 'fix',
+    message: 'approved fix',
+    plan: { steps: ['implement'], checks: ['verify'] },
+    executor: { model: 'build' },
+    repair: { model: 'repair' },
+    reviewer: { model: 'review' }
+  }
+  const calls = []
+  let final
+  await runProject(state, {
+    valid: () => true,
+    execute: async (route, message) => {
+      calls.push(route.model)
+      if (route === state.executor) return { report: 'report only', secret: 'private' }
+      assert.match(message, /approved fix/)
+      assert.match(message, /missing change/)
+      throw Error('interrupted')
+    },
+    review: async (route, request) => {
+      calls.push(route.model)
+      const data = JSON.parse(request.prompt.split('\n').at(-1))
+      assert.deepEqual(data.acceptance, ['verify'])
+      assert.equal(data.originalRequest, 'fix')
+      assert.equal(data.evidence[0].toolChanges, 'not_observed')
+      assert.equal(data.independentVerification, 'not_observed')
+      assert.ok(!request.prompt.includes('private'))
+      return JSON.stringify({ passed: false, feedback: 'missing change' })
+    },
+    update: (_, detail, done) => {
+      if (done) final = detail
+    }
+  })
+  assert.deepEqual(calls, ['build', 'review', 'repair'])
+  assert.match(final, /写入状态待核对/)
+})
 test('project routing distinguishes document creation, edits and mixed-language work', () => {
   for (const task of [
     '修改 README.md',

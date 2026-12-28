@@ -1,4 +1,5 @@
 import type { Run } from './core.ts'
+import { usageReport } from './model-usage.ts'
 
 function cell(value: unknown) {
   const raw = String(value ?? '')
@@ -31,40 +32,52 @@ export function exportCsv(runs: Run[]) {
     'failures',
     'version',
     'estimate_virtual',
-    'actual'
+    'actual',
+    'price_status',
+    'estimated_currency',
+    'estimated_amount'
   ]
-  const rows = runs.flatMap((run) =>
-    (run.events.length ? run.events : [{}]).map((e) => [
-      run.id,
-      run.project
-        ? run.spec.routes?.plan?.platform === 'dsh-api'
-          ? 'dsh_api'
-          : 'local_inference'
-        : run.spec.lab
-          ? 'real_cli_simulated_provider'
-          : 'simulation',
-      run.project ? 'project' : (run.spec.rule ?? 'classic'),
-      run.status,
-      new Date(run.started).toISOString(),
-      e.stage,
-      e.state,
-      e.target?.platform,
-      e.target?.provider,
-      e.target?.model,
-      e.confirmed,
-      e.observed,
-      e.requests,
-      e.agentRequests,
-      e.usage?.input,
-      e.usage?.output,
-      e.evidence,
-      e.ms,
-      e.report?.count,
-      e.report?.failures?.join(' / '),
-      e.version ?? e.report?.version,
-      e.estimate ?? 'unknown',
-      'unknown'
-    ])
-  )
+  const rows = runs.flatMap((run) => {
+    const estimates = new Map(
+      (run.project ? usageReport(run).stages : []).map((row) => [row.index, row.estimate])
+    )
+    return (run.events.length ? run.events : [{}]).map((e, i) => {
+      const estimate = estimates.get(i)
+      return [
+        run.id,
+        run.project
+          ? run.spec.routes?.plan?.platform === 'dsh-api'
+            ? 'dsh_api'
+            : 'local_inference'
+          : run.spec.lab
+            ? 'real_cli_simulated_provider'
+            : 'simulation',
+        run.project ? 'project' : (run.spec.rule ?? 'classic'),
+        run.status,
+        new Date(run.started).toISOString(),
+        e.stage,
+        e.state,
+        e.target?.platform,
+        e.target?.provider,
+        e.target?.model,
+        e.confirmed,
+        e.observed,
+        e.requests,
+        e.agentRequests,
+        e.usage?.input,
+        e.usage?.output,
+        e.evidence,
+        e.ms,
+        e.report?.count,
+        e.report?.failures?.join(' / '),
+        e.version ?? e.report?.version,
+        e.estimate ?? 'unknown',
+        'unknown',
+        estimate?.status,
+        estimate?.status === 'estimated' ? estimate.currency : '',
+        estimate?.status === 'estimated' ? estimate.amount : ''
+      ]
+    })
+  })
   return '\uFEFF' + [headers, ...rows].map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n'
 }
