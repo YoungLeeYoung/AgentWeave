@@ -1,4 +1,5 @@
 import { createServer } from 'node:net'
+import { BeforeInferenceError } from './execution-budget.ts'
 import { spawn } from 'node:child_process'
 import { randomBytes, createHash } from 'node:crypto'
 import { resolve } from 'node:path'
@@ -27,7 +28,7 @@ export function localModels(): Target[] {
     }))
 }
 export async function verified(binding: string, signal: AbortSignal) {
-  if (!Object.hasOwn(hashes, binding)) throw Error('model_unavailable')
+  if (!Object.hasOwn(hashes, binding)) throw new BeforeInferenceError('model_unavailable')
   const hash = createHash('sha256')
   for await (const chunk of createReadStream(pathFor(binding), { signal })) hash.update(chunk)
   if (hash.digest('hex') !== hashes[binding]) throw Error('model_unavailable')
@@ -52,10 +53,10 @@ export async function chat(
   if (!/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(base)) throw Error('policy')
   const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key }
   const catalog = await fetch(base + '/models', { headers, signal, redirect: 'error' })
-  if (!catalog.ok) throw Error('model_unavailable')
+  if (!catalog.ok) throw new BeforeInferenceError('model_unavailable')
   const { data } = (await catalog.json()) as any
   if (!Array.isArray(data) || data.filter((m) => m.id === target.model).length !== 1)
-    throw Error('catalog')
+    throw new BeforeInferenceError('catalog')
   const result = await fetch(base + '/chat/completions', {
     method: 'POST',
     headers,
@@ -136,7 +137,7 @@ export const localGenerate: Generate = async (target, prompt, schema, signal) =>
   try {
     for (let i = 0; i < 200; i++) {
       timeout.throwIfAborted()
-      if (failed || proc.exitCode !== null) throw Error('model_unavailable')
+      if (failed || proc.exitCode !== null) throw new BeforeInferenceError('model_unavailable')
       const health = await fetch(base + '/health', { signal: timeout, redirect: 'error' }).catch(
         () => null
       )

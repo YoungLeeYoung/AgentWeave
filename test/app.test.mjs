@@ -44,6 +44,32 @@ test('dead run owners are reconciled without restarting interrupted writes', (t)
   assert.throws(() => app.resume('repair'))
   app.close()
 })
+test('dead owner invalidates an outstanding replan without resuming the task', (t) => {
+  const root = temp(t)
+  runtime(root).close()
+  const owner = spawnSync(process.execPath, ['--version'], { windowsHide: true }).pid
+  const db = new DatabaseSync(join(root, 'runs.db'))
+  const run = {
+    id: randomUUID(),
+    owner,
+    status: 'awaiting_approval',
+    events: [{ stage: 'build', state: 'failed' }],
+    replans: [{ status: 'pending', id: randomUUID() }]
+  }
+  try {
+    db.prepare("INSERT INTO records VALUES('run',?,?)").run(run.id, JSON.stringify(run))
+  } finally {
+    db.close()
+  }
+  const app = runtime(root)
+  try {
+    assert.equal(app.list()[0].replans[0].status, 'invalidated')
+    assert.equal(app.list()[0].status, 'reconcile')
+    assert.throws(() => app.decide(run.replans[0].id, true), /no_pending_plan/)
+  } finally {
+    app.close()
+  }
+})
 test('unknown rules and arbitrary CLI tasks are refused before dispatch', (t) => {
   const app = runtime(temp(t))
   assert.throws(() => app.launch({ ...example, rule: 'unknown' }))

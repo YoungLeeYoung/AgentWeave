@@ -35,14 +35,19 @@ export function exportCsv(runs: Run[]) {
     'actual',
     'price_status',
     'estimated_currency',
-    'estimated_amount'
+    'estimated_amount',
+    'planned_input',
+    'planned_output',
+    'planned_amount',
+    'usage_minus_plan'
   ]
   const rows = runs.flatMap((run) => {
     const estimates = new Map(
-      (run.project ? usageReport(run).stages : []).map((row) => [row.index, row.estimate])
+      (run.project ? usageReport(run).stages : []).map((row) => [row.index, row])
     )
     return (run.events.length ? run.events : [{}]).map((e, i) => {
-      const estimate = estimates.get(i)
+      const comparison = estimates.get(i)
+      const estimate = comparison?.estimate
       return [
         run.id,
         run.project
@@ -75,7 +80,11 @@ export function exportCsv(runs: Run[]) {
         'unknown',
         estimate?.status,
         estimate?.status === 'estimated' ? estimate.currency : '',
-        estimate?.status === 'estimated' ? estimate.amount : ''
+        estimate?.status === 'estimated' ? estimate.amount : '',
+        comparison?.forecast?.input,
+        comparison?.forecast?.output,
+        comparison?.forecast?.amount,
+        comparison?.difference
       ]
     })
   })

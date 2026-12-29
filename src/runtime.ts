@@ -77,17 +77,20 @@ export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] 
   const active = new Map<string, AbortController>()
   const waiting = new Map<string, (approved: boolean) => void>()
   function approve(run: Run, signal: AbortSignal) {
+    return waitForDecision(run.id, signal, 15 * 60 * 1000)
+  }
+  function waitForDecision(key: string, signal: AbortSignal, ms: number) {
     signal.throwIfAborted()
     return new Promise<boolean>((resolve) => {
       const cancel = () => finish(false)
-      const timer = setTimeout(cancel, 15 * 60 * 1000)
+      const timer = setTimeout(cancel, ms)
       function finish(approved: boolean) {
         clearTimeout(timer)
         signal.removeEventListener('abort', cancel)
-        waiting.delete(run.id)
+        waiting.delete(key)
         resolve(approved)
       }
-      waiting.set(run.id, finish)
+      waiting.set(key, finish)
       signal.addEventListener('abort', cancel, { once: true })
     })
   }
@@ -104,6 +107,8 @@ export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] 
         const row = db.prepare("SELECT data FROM records WHERE kind='run' AND id=?").get(prior.id)
         if (!row || row.data !== JSON.stringify(prior)) return
         const task = contexts.interrupt(prior.id)
+        for (const proposal of prior.replans ?? [])
+          if (proposal.status === 'pending') proposal.status = 'invalidated'
         const last = prior.events.at(-1)
         prior.status =
           last?.stage === 'check' && !(task && contextCheckpoint(task).requiresReconciliation)
@@ -347,7 +352,14 @@ export function runtime(root = '.agentweave', profiles: readonly ModelProfile[] 
         root,
         config,
         name,
-        { save, approve: decision, createContext: contexts.create, catalog },
+        {
+          save,
+          approve: decision,
+          createContext: contexts.create,
+          catalog,
+          approveReplan: (request, signal) =>
+            waitForDecision(request.id, signal, Math.max(0, request.expires - Date.now()))
+        },
         control,
         adapter,
         approved

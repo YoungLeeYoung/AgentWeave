@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { DatabaseSync } from 'node:sqlite'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -56,6 +57,70 @@ test('Edge allocation preview rejects over-budget plans and returns to manual ro
     await button('批准分配并开始规划').waitFor({ state: 'hidden' })
     await mode.selectOption('manual')
     await button('开始本地开发').waitFor()
+    // A synthetic pending replan tests the UI without authorizing any host operation.
+    const target = targets[0]
+    const forecast = { target, stage: 'plan', input: 500, output: 100, amount: '0.0006' }
+    const row = { target, stage: 'build', amount: '0.0001' }
+    const run = {
+      id: 'fixture-run',
+      status: 'awaiting_approval',
+      project: 'demo',
+      started: Date.now(),
+      spec: { task: 'Budget UI test' },
+      allocation: { amount: '0.0007', policy: { currency: 'CNY', budget: '0.001' } },
+      events: [
+        {
+          stage: 'plan',
+          target,
+          at: Date.now(),
+          state: 'completed',
+          confirmed: target.model,
+          observed: target.model,
+          requests: 1,
+          evidence: 'model_response',
+          price: profiles[0].price,
+          forecast,
+          usage: { input: 700, output: 100 },
+          plan: { steps: ['check'], criteria: ['ok'], files: ['demo.js'] }
+        }
+      ],
+      replans: [
+        {
+          id: 'fixture-proposal',
+          stage: 'build',
+          reason: 'budget',
+          spent: '0.0008',
+          status: 'pending',
+          expires: Date.now() + 60000,
+          previous: [row],
+          proposal: {
+            choices: [row],
+            policy: { budget: '0.0002' },
+            amount: '0.0001',
+            remaining: '0.0001'
+          }
+        }
+      ]
+    }
+    const db = new DatabaseSync(join(root, 'runs.db'))
+    try {
+      db.prepare("INSERT INTO records VALUES('run',?,?)").run(run.id, JSON.stringify(run))
+    } finally {
+      db.close()
+    }
+    await button('执行时间线').click()
+    await page.getByText(/已使用至少 80%/).waitFor()
+    await button('批准重新分配').waitFor()
+    assert.equal(await button('批准并编程').count(), 0)
+    let answer
+    await page.route('**/decision', (route) => {
+      answer = route.request().postDataJSON()
+      return route.fulfill({ json: {} })
+    })
+    const sent = page.waitForResponse((res) => res.url().endsWith('/decision'))
+    await button('批准重新分配').click()
+    await sent
+    assert.deepEqual(answer, { id: 'fixture-proposal', accepted: true })
     assert.deepEqual(errors, [])
   } finally {
     await browser?.close()

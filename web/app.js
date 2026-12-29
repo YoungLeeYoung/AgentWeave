@@ -271,6 +271,109 @@ function AllocationPanel({ project, post, start }) {
       )
   )
 }
+function BudgetProgress({ run, post }) {
+  const p = run.budgetProgress
+  if (!p) return null
+  const statuses = {
+    within: '预算内',
+    pending: '等待用量回执',
+    unknown: '用量或价格未确认',
+    near: '已使用至少 80%',
+    exhausted: '预算已用完',
+    over: '已超过预算'
+  }
+  return h(
+    'div',
+    { className: 'capabilities' },
+    h(
+      'strong',
+      null,
+      statuses[p.status] +
+        ' · ' +
+        p.currency +
+        ' · 预算 ' +
+        p.budget +
+        ' · 原方案 ' +
+        p.original +
+        ' · 已知用量折算 ' +
+        p.known +
+        ' · 余额 ' +
+        (p.remaining ?? '未知')
+    ),
+    h(
+      'p',
+      null,
+      '偏差为用量折算减去预计费用，负数表示低于预估。折算金额不代表实付。' +
+        (p.finalDifference === null ? '' : ' 整次运行相对原方案偏差 ' + p.finalDifference)
+    ),
+    table(
+      ['阶段 / 模型', '预计输入 / 输出', '回执输入 / 输出', '预计费用', '用量折算', '偏差'],
+      run.comparisons.map((r) => [
+        stages[r.stage] + ' / ' + r.target.model,
+        r.forecast ? r.forecast.input + ' / ' + r.forecast.output : '—',
+        (r.input ?? '—') + ' / ' + (r.output ?? '—'),
+        r.forecast?.amount ?? '—',
+        r.estimate.amount ?? '未知',
+        r.difference ?? '—'
+      ])
+    ),
+    ...(run.replans ?? []).map((r) => {
+      const pending = r.status === 'pending' && run.status === 'awaiting_approval'
+      const reason =
+        {
+          stale_plan: '原模型不可用或报价已失效',
+          budget: '原方案超出剩余预算',
+          model_unavailable: '请求发出前模型不可用'
+        }[r.reason] ?? '阶段输出校验失败'
+      const label = {
+        pending: '待审批',
+        approved: '已批准',
+        rejected: '已拒绝或超时',
+        invalidated: '已失效'
+      }[r.status]
+      const route = (t) => [t.platform, t.provider, t.model, t.binding].join(' / ')
+      return h(
+        'div',
+        { key: r.id },
+        h('b', null, '重新分配 · ' + label + ' · ' + reason),
+        h(
+          'p',
+          null,
+          '已发生 ' +
+            r.spent +
+            ' · 剩余预算 ' +
+            r.proposal.policy.budget +
+            ' · 后续预计 ' +
+            r.proposal.amount +
+            ' · 预计余额 ' +
+            r.proposal.remaining
+        ),
+        table(
+          ['阶段', '原绑定', '新绑定', '原费用', '新费用'],
+          r.proposal.choices.map((c, i) => [
+            stages[c.stage],
+            route(r.previous[i].target),
+            route(c.target),
+            r.previous[i].amount,
+            c.amount
+          ])
+        ),
+        pending &&
+          h(
+            'div',
+            null,
+            h(
+              'p',
+              null,
+              '请在 ' + new Date(r.expires).toLocaleTimeString() + ' 前确认。已完成阶段不会重跑。'
+            ),
+            button('批准重新分配', () => post('/decision', { id: r.id, accepted: true }), true),
+            button('拒绝并停止', () => post('/decision', { id: r.id, accepted: false }))
+          )
+      )
+    })
+  )
+}
 function App() {
   const [automatic, setAutomatic] = useState(false)
   const [projectIndex, chooseProject] = useState(0)
@@ -347,6 +450,7 @@ function App() {
   }
   const active = (r) => ['queued', 'running', 'awaiting_approval'].includes(r.status)
   const current = runs.find((r) => r.id === id) || (!id && runs[0])
+  const developmentPlan = current?.events.find((e) => e.plan)?.plan
   const enabled = Object.keys(stages).filter(
     (s) =>
       !(
@@ -760,19 +864,7 @@ function App() {
           '运行记录'
         ),
         h('h3', null, current.spec.task),
-        current.allocation &&
-          h(
-            'p',
-            null,
-            '批准预算 ' +
-              current.allocation.policy.currency +
-              ' ' +
-              current.allocation.policy.budget +
-              ' · 方案估算 ' +
-              current.allocation.amount +
-              ' · 已报告用量折算 ' +
-              (current.usageTotals ? estimateText(current.usageTotals) : '未知')
-          ),
+        current.allocation && h(BudgetProgress, { run: current, post }),
         current.allocationError &&
           h(
             'p',
@@ -780,6 +872,8 @@ function App() {
             {
               budget: '剩余预算不足',
               unknown_usage: '上次用量不完整',
+              no_alternative: '没有符合预算和能力要求的替代方案，或已达重规划上限',
+              replan_rejected: '重新分配未获批准',
               stale_plan: '工程、模型或报价已变化'
             }[current.allocationError] || '当前方案无法继续'
           ),
@@ -811,15 +905,17 @@ function App() {
             )
           ),
         current.project &&
-          current.events[0]?.plan?.steps &&
+          developmentPlan?.steps &&
           h(
             'div',
             { className: 'capabilities' },
             h('b', null, '规划模型交接内容'),
-            h('ol', null, ...current.events[0].plan.steps.map((step, i) => h('li', { key: i }, step)))
+            h('ol', null, ...developmentPlan.steps.map((step, i) => h('li', { key: i }, step)))
           ),
         current.spec.routes?.plan?.platform !== 'dsh-api' &&
           current.status === 'awaiting_approval' &&
+          !current.replans?.some((r) => r.status === 'pending') &&
+          developmentPlan &&
           h(
             'div',
             { className: 'capabilities' },
@@ -828,9 +924,9 @@ function App() {
               'p',
               null,
               '写入独立目录中的 ' +
-                current.events[0].plan.files.join('、') +
+                developmentPlan.files.join('、') +
                 '。验收条件包括' +
-                current.events[0].plan.criteria.join('、') +
+                developmentPlan.criteria.join('、') +
                 '。'
             ),
             h(

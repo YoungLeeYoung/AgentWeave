@@ -1,6 +1,7 @@
 import { routeEvidence } from './route-evidence.ts'
 import { createFlowContext } from './flow-context.ts'
-import type { Catalog } from './model-catalog.ts'
+import { BeforeInferenceError, type Dispatch, type Replan } from './execution-budget.ts'
+import { modelKey, type Catalog } from './model-catalog.ts'
 import {
   ContextBudgetError,
   validateContextBudget,
@@ -89,6 +90,8 @@ export interface Verifier {
 }
 export interface Store {
   beforeDispatch?: (stage: Stage, target: Target, run: Run) => void
+  authorizeDispatch?: (stage: Stage, target: Target, run: Run, retry?: string) => Promise<Dispatch>
+  approveReplan?: (request: Replan, signal: AbortSignal) => Promise<boolean>
   catalog?: Catalog
   createContext?(initial: TaskContextV1): ContextHead
   save(run: Run): void
@@ -97,6 +100,7 @@ export interface Store {
 export type Run = {
   allocation?: import('./model-planner.ts').Allocation
   allocationError?: string
+  replans?: Replan[]
   id: string
   spec: Spec
   status: string
@@ -165,9 +169,10 @@ export async function runFlow(
   const token = run.id
   let contextFlow: ReturnType<typeof createFlowContext> | undefined
   let event: any
-  function start(stage: string, target?: Target) {
+  function start(stage: string, target?: Target, forecast?: Dispatch['forecast']) {
     signal.throwIfAborted()
     event = { stage, target, at: Date.now(), state: 'running' }
+    if (forecast) event.forecast = forecast
     const price = target && store.catalog?.lookup(target)?.price
     if (price) event.price = price
     run.events.push(event)
@@ -178,15 +183,31 @@ export async function runFlow(
     Object.assign(event, { state, ms: Date.now() - event.at })
     store.save(run)
   }
-  async function ask(stage: Stage, input: object) {
-    if (run.events.filter((e) => e.target).length >= (spec.maxCalls ?? 4)) throw Error('budget')
-    const target = targets.get(stage)!
-    if (store.beforeDispatch) {
+  async function ask(stage: Stage, input: object, retry?: string): Promise<any> {
+    signal.throwIfAborted()
+    if (run.events.filter((e) => e.target && !e.notDispatched).length >= (spec.maxCalls ?? 4))
+      throw Error('budget')
+    let target = targets.get(stage)!
+    let dispatch: Dispatch | undefined
+    if (store.beforeDispatch || store.authorizeDispatch) {
       try {
-        store.beforeDispatch(stage, target, run)
+        dispatch = await store.authorizeDispatch?.(stage, target, run, retry)
+        signal.throwIfAborted()
+        if (dispatch) {
+          target = dispatch.target
+          const matches = agent
+            .catalog()
+            .filter((t) => t.platform === target.platform && t.binding === target.binding)
+          if (matches.length !== 1 || modelKey(matches[0]) !== modelKey(target))
+            throw Error('stale_plan')
+        }
+        store.beforeDispatch?.(stage, target, run)
       } catch (error) {
         run.allocationError =
-          error instanceof Error && ['budget', 'stale_plan', 'unknown_usage'].includes(error.message)
+          error instanceof Error &&
+          ['budget', 'stale_plan', 'unknown_usage', 'no_alternative', 'replan_rejected'].includes(
+            error.message
+          )
             ? error.message
             : 'allocation_blocked'
         throw error
@@ -194,7 +215,7 @@ export async function runFlow(
     }
     const delivery = contextFlow?.prepare(stage, target, workspace.snapshot().version)
     if (delivery) input = { ...input, handoff: delivery.packet }
-    start(stage, target)
+    start(stage, target, dispatch?.forecast)
     const record = (receipt: ResponseReceipt) => {
       if (receipt.contextUsage) event.contextUsage = receipt.contextUsage
       const {
@@ -220,19 +241,37 @@ export async function runFlow(
         selection
       })
     }
-    const result = await agent.execute(
-      stage,
-      { ...target },
-      structuredClone(input),
-      signal,
-      record,
-      delivery?.verify,
-      spec.contextBudget
-    )
-    signal.throwIfAborted()
-    record(result)
-    if (routeEvidence(target, result) === 'unverified') throw Error('route')
-    return result.output
+    try {
+      const result = await agent.execute(
+        stage,
+        { ...target },
+        structuredClone(input),
+        signal,
+        (receipt) => {
+          record(receipt)
+          if (dispatch) store.save(run)
+        },
+        delivery?.verify,
+        spec.contextBudget
+      )
+      signal.throwIfAborted()
+      record(result)
+      if (routeEvidence(target, result) === 'unverified') throw Error('route')
+      if (dispatch && stage === 'plan') definition.validatePlan?.(result.output)
+      return result.output
+    } catch (error) {
+      if (!dispatch || signal.aborted || !(error instanceof Error)) throw error
+      const unavailable = error instanceof BeforeInferenceError && !event.requests
+      const invalid =
+        event.requests === 1 &&
+        ['malformed_output', 'invalid_plan', 'invalid_review', 'invalid_edit'].includes(error.message)
+      if (!unavailable && !invalid) throw error
+      if (unavailable) event.notDispatched = true
+      const reason = unavailable ? 'model_unavailable' : error.message
+      event.errorCode = reason
+      end('failed')
+      return ask(stage, input, reason)
+    }
   }
   async function work() {
     const { criteria, files, context } = definition
@@ -263,7 +302,7 @@ export async function runFlow(
         JSON.stringify(p.questions) !== '[]'
       )
         throw Error('plan')
-      definition.validatePlan?.(p)
+      if (!store.authorizeDispatch || definition.restoredSteps) definition.validatePlan?.(p)
       if (!criteria.length) throw Error('empty contract')
       contextFlow?.plan(p.steps)
       if (definition.validatePlan) plan = { ...plan, ...{ steps: p.steps } }
@@ -387,9 +426,11 @@ export async function runFlow(
         ? 'cancelled'
         : error instanceof Error && error.message === 'budget'
           ? 'budget_reached'
-          : !run.allocationError && event?.stage === 'check'
-            ? 'verification_error'
-            : 'blocked'
+          : run.allocationError === 'replan_rejected'
+            ? 'rejected'
+            : !run.allocationError && event?.stage === 'check'
+              ? 'verification_error'
+              : 'blocked'
     if (event?.state === 'running') {
       const known = [
         'context_budget_exceeded',

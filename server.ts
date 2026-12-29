@@ -52,7 +52,7 @@ export function serve(
     return JSON.stringify({
       runs: app.list('run', 50).map((r) => {
         if (!r.project) return r
-        const { totals } = usageReport(r)
+        const { totals, budget, stages } = usageReport(r)
         // Preserve the original dashboard fields. Completeness is explicit in usageTotals.
         const usage = {
           calls: totals.observedRequests + totals.preparedRequests,
@@ -60,7 +60,12 @@ export function serve(
           output: totals.knownOutput ?? 0,
           gateway: totals.gatewayRequests
         }
-        return { ...r, usage, usageTotals: totals }
+        return {
+          ...r,
+          usage,
+          usageTotals: totals,
+          ...(budget ? { budgetProgress: budget, comparisons: stages } : {})
+        }
       }),
       templates: app.list('template'),
       routings: app.list('routing').filter((item) => registered.some((p) => p.name === item.project)),

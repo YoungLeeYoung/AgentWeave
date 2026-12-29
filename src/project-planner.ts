@@ -4,7 +4,7 @@ import type { Run, Stage, Target } from './core.ts'
 import { collect, contractHash, hashFiles, type Project } from './project.ts'
 import { amountUnits, modelKey, type Catalog } from './model-catalog.ts'
 import { planModels, type Allocation, type Demand, type Policy } from './model-planner.ts'
-import { usageReport } from './model-usage.ts'
+import { executionBudget, type ConfirmReplan, type Dispatch } from './execution-budget.ts'
 import { validateContextBudget } from './context-window.ts'
 import type { TaskContextV1 } from './task-context.ts'
 
@@ -28,7 +28,14 @@ export function allocationConstraints({ policy }: Allocation): TaskContextV1['co
 export type ApprovedProject = {
   allocation: Allocation
   baseline: string
-  check: (stage: Stage, target: Target, run: Run, executionCatalog?: Catalog) => void
+  check: (
+    stage: Stage,
+    target: Target,
+    run: Run,
+    executionCatalog: Catalog | undefined,
+    confirm: ConfirmReplan,
+    retry?: string
+  ) => Promise<Dispatch>
 }
 
 export function projectPlanner(
@@ -113,43 +120,32 @@ export function projectPlanner(
       config.spec.contextBudget[c.stage] = c.input - overhead
     }
     const approvedSpec = structuredClone(config.spec)
+    const dispatch = executionBudget(allocation, catalog, live, clock)
     let owner: string | undefined
     const approved: ApprovedProject = {
       allocation: structuredClone(allocation),
       baseline: fresh.baseline,
-      check(stage, target, run, executionCatalog) {
+      async check(stage, target, run, executionCatalog, confirm, retry) {
         owner ??= run.id
-        if (owner !== run.id || !isDeepStrictEqual(run.allocation, allocation)) throw Error('stale_plan')
-        const index = allocation.choices.findIndex((c) => c.stage === stage)
-        const c = allocation.choices[index]
-        if (
-          !c ||
-          modelKey(target) !== modelKey(c.target) ||
-          !isDeepStrictEqual(run.spec, approvedSpec) ||
-          run.events.some((e) => e.target && e.stage === stage)
-        )
-          throw Error('stale_plan')
-        const current = live()
-        const remaining = allocation.choices.slice(index)
-        for (const row of remaining) {
-          const matches = current.filter(
-            (t) => t.platform === row.target.platform && t.binding === row.target.binding
-          )
+        function verify(remaining: Allocation['choices']) {
+          const original = allocation.choices.find((r) => r.stage === stage)
           if (
-            matches.length !== 1 ||
-            modelKey(matches[0]) !== modelKey(row.target) ||
-            clock() >= row.validUntilMs ||
-            !isDeepStrictEqual(catalog.lookup(row.target), executionCatalog?.lookup(row.target))
+            owner !== run.id ||
+            !original ||
+            modelKey(target) !== modelKey(original.target) ||
+            !isDeepStrictEqual(run.allocation, allocation) ||
+            !isDeepStrictEqual(run.spec, approvedSpec) ||
+            remaining.some(
+              (row) =>
+                !isDeepStrictEqual(catalog.lookup(row.target), executionCatalog?.lookup(row.target))
+            ) ||
+            run.events.some((e) => e.target && e.stage === stage && e.state !== 'failed') ||
+            hashFiles(collect(config)) !== fresh.baseline ||
+            contractHash(config) !== fresh.contract
           )
             throw Error('stale_plan')
         }
-        if (hashFiles(collect(config)) !== fresh.baseline || contractHash(config) !== fresh.contract)
-          throw Error('stale_plan')
-        const totals = usageReport(run).totals
-        if (totals.unpriced) throw Error('unknown_usage')
-        const spent = amountUnits(totals.estimatedByCurrency[allocation.policy.currency] ?? '0')
-        const reserve = remaining.reduce((n, row) => n + amountUnits(row.amount), 0n)
-        if (spent + reserve > amountUnits(allocation.policy.budget)) throw Error('budget')
+        return dispatch(run, stage, verify, confirm, retry)
       }
     }
     return { config, approved }

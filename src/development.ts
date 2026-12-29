@@ -99,8 +99,28 @@ export function develop(
             if (!r.ended) save(r)
           },
           approve: store.approve,
-          beforeDispatch: approved
-            ? (stage, target, run) => approved.check(stage, target, run, store.catalog)
+          beforeDispatch: store.beforeDispatch,
+          authorizeDispatch: approved
+            ? (stage, target, run, retry) =>
+                approved.check(
+                  stage,
+                  target,
+                  run,
+                  store.catalog,
+                  async (request) => {
+                    if (!store.approveReplan) return false
+                    run.status = 'awaiting_approval'
+                    save(run)
+                    try {
+                      const accepted = await store.approveReplan(request, control.signal)
+                      control.signal.throwIfAborted()
+                      return accepted
+                    } finally {
+                      run.status = 'running'
+                    }
+                  },
+                  retry
+                )
             : undefined,
           catalog: store.catalog,
           createContext: store.createContext

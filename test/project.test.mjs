@@ -26,6 +26,7 @@ import { runtime } from '../src/runtime.ts'
 import { projectPlanner } from '../src/project-planner.ts'
 import { modelCatalog } from '../src/model-catalog.ts'
 import { localLimits } from '../src/local.ts'
+import { BeforeInferenceError } from '../src/execution-budget.ts'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 
@@ -102,6 +103,117 @@ function planningFixture(t) {
   const planner = projectPlanner(modelCatalog(profiles), () => live, localLimits)
   return { ...setupData, planner, profiles, live }
 }
+async function dynamicRun(t, cause, decision) {
+  const { temp, project, profiles, live } = planningFixture(t)
+  const spare = { ...catalog[1], binding: 'spare', model: 'spare' }
+  live.push(spare)
+  profiles.push({
+    ...profiles[1],
+    capabilities: ['code'],
+    target: spare,
+    price: { ...profiles[1].price, inputPerMillion: '2' }
+  })
+  if (cause === 'budget') {
+    profiles[1].capabilities.push('javascript')
+    profiles[1].price.inputPerMillion = '3'
+  }
+  const planner = projectPlanner(modelCatalog(profiles), () => live, localLimits)
+  const preferences = { ...policy, preference: 'coverage' }
+  const amount = planner.preview(project, preferences).amount
+  const preview = planner.preview(project, { ...preferences, budget: cause === 'budget' ? amount : '1' })
+  const { config, approved } = planner.approve(project, preview.id, true)
+  const app = runtime(temp, profiles)
+  const calls = []
+  const adapter = inferenceAdapter(config, [...live], async (target, prompt, schema, signal, stage) => {
+    calls.push(target.model)
+    if (stage === 'plan' && cause === 'stale_plan') live.splice(1, 1)
+    if (target.model === 'developer' && cause === 'model_unavailable')
+      throw new BeforeInferenceError('model_unavailable')
+    if (target.model === 'developer' && cause === 'transport') throw Error('transport')
+    const bad =
+      (cause === 'malformed_output' || cause === 'unknown_usage') && target.model === 'developer'
+    const content = bad
+      ? 'bad json'
+      : JSON.stringify(
+          {
+            plan: { steps: ['use the agreed plan'] },
+            build: edits(main),
+            review: { accepted: true, reason: 'ok' }
+          }[stage]
+        )
+    const excess = stage === 'plan' && cause === 'budget'
+    if (target.model === 'spare') assert.ok(prompt.includes('use the agreed plan'))
+    return {
+      model: target.model,
+      content,
+      inputTokens:
+        bad && cause === 'unknown_usage' ? undefined : excess ? preview.choices[0].input + 100 : 10,
+      outputTokens: excess ? preview.choices[0].output : 10
+    }
+  })
+  const { run, done } = app.project(config, 'demo', undefined, async () => true, adapter, approved)
+  try {
+    for (let n = 0; n < 300 && !run.ended && !run.replans?.length; n++)
+      await new Promise((r) => setTimeout(r, 10))
+    if (decision) {
+      const pending = run.replans?.[0]
+      assert.equal(
+        pending?.status,
+        'pending',
+        JSON.stringify(run.events.map((e) => [e.stage, e.state, e.errorCode]))
+      )
+      assert.equal(pending.reason, cause)
+      assert.equal(pending.proposal.choices[0].target.model, 'spare')
+      assert.ok(!calls.includes('spare'))
+      assert.throws(() => app.decide(run.id, true), /no_pending_plan/)
+      if (decision === 'cancel') app.cancel(run.id)
+      else app.decide(pending.id, decision === 'approve')
+      assert.throws(() => app.decide(pending.id, true), /no_pending_plan/)
+    } else assert.ok(run.ended)
+    await done
+    assert.equal(calls.filter((m) => m === 'planner').length, 1)
+    const usage = app.usage(run.id)
+    if (decision === 'approve') {
+      assert.equal(
+        run.status,
+        'passed',
+        JSON.stringify(run.events.map((e) => [e.stage, e.state, e.errorCode]))
+      )
+      assert.equal(run.replans[0].status, 'approved')
+      assert.deepEqual(calls.slice(-2), ['spare', 'reviewer'])
+      assert.equal(usage.totals.observedRequests, cause === 'malformed_output' ? 4 : 3)
+      assert.equal(app.context(run.id).events.filter((e) => e.change.kind === 'writeIntent').length, 1)
+      assert.equal(run.allocation.choices[1].target.model, 'developer')
+      assert.equal(usage.budget.complete, true)
+      assert.equal(app.list()[0].replans[0].status, 'approved')
+    } else {
+      assert.ok(!calls.includes('spare'))
+      assert.equal(
+        run.status,
+        decision === 'reject'
+          ? 'rejected'
+          : decision === 'cancel'
+            ? 'cancelled'
+            : cause === 'transport'
+              ? 'reconcile'
+              : 'blocked'
+      )
+      if (!decision) assert.equal(run.replans, undefined)
+    }
+  } finally {
+    app.close()
+    await done
+  }
+}
+for (const cause of ['stale_plan', 'model_unavailable', 'malformed_output', 'budget']) {
+  test('approved suffix only resumes unfinished stages after ' + cause, (t) =>
+    dynamicRun(t, cause, 'approve')
+  )
+}
+test('rejecting a new allocation stops execution', (t) => dynamicRun(t, 'stale_plan', 'reject'))
+test('cancellation invalidates a pending replacement', (t) => dynamicRun(t, 'stale_plan', 'cancel'))
+test('uncertain write cannot trigger failover', (t) => dynamicRun(t, 'transport'))
+test('invalid model output without usage cannot trigger failover', (t) => dynamicRun(t, 'unknown_usage'))
 test('one-use allocation approval binds source and live routes, without dispatch on preview', (t) => {
   const { project, planner, root, live } = planningFixture(t)
   const preview = () => planner.preview(project, policy)
